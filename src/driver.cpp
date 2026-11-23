@@ -3,6 +3,10 @@
 
 #include <chrono>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <string>
 
 namespace iotbox {
 
@@ -131,6 +135,168 @@ void PtzDevice::heartbeat() {
     s.metrics.v0 = static_cast<std::int64_t>(pan_.load(std::memory_order_relaxed) * 100);   // 姿态也进快照, 供上层无锁读
     s.metrics.v1 = static_cast<std::int64_t>(tilt_.load(std::memory_order_relaxed) * 100);
     cache_.publish(s);
+}
+
+// ============================================================
+//  MockFrameSource：世界场景 + 视口 —— 视觉闭环的"传感器"
+//  这里唯一的职责是"按位姿产出一帧真实随动画面"，不做任何业务判断。
+// ============================================================
+MockFrameSource::MockFrameSource(PtzDevice* ptz)
+    : MockFrameSource(ptz, View{}) {}
+
+MockFrameSource::MockFrameSource(PtzDevice* ptz, const View& v)
+    : ptz_(ptz)
+    , view_(v)
+    , pool_(8, static_cast<std::size_t>(v.outW) * static_cast<std::size_t>(v.outH))
+{
+    buildScene(7);
+}
+
+int MockFrameSource::open(const DeviceConfig& c) {
+    id_ = c.id;
+    online_.store(true, std::memory_order_release);
+    DeviceStatus s; s.state = DeviceState::ONLINE; s.ts = static_cast<std::int64_t>(c.id);
+    cache_.publish(s);
+    return 0;
+}
+void MockFrameSource::close() {
+    online_.store(false, std::memory_order_release);
+    DeviceStatus s; s.state = DeviceState::OFFLINE; cache_.publish(s);
+}
+void MockFrameSource::heartbeat() {
+    DeviceStatus s;
+    s.state = online_.load(std::memory_order_relaxed) ? DeviceState::ONLINE : DeviceState::FAULT;
+    s.ts    = static_cast<std::int64_t>(seq_.load(std::memory_order_relaxed));
+    cache_.publish(s);
+}
+bool MockFrameSource::grab(FrameHandle& out, int) {
+    if (!online_.load(std::memory_order_relaxed)) return false;
+    if (!pool_.acquire(out)) return false;              // 池空 -> 交上层按背压处理
+    auto* p = static_cast<std::uint8_t*>(pool_.map(out));
+    if (!p) { pool_.release(out); return false; }
+    renderTo(p);
+    seq_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// 视口推导：世界宽代表 360°，一屏只占 fovDeg/360，zoom 再除以倍数。
+//   pan 增大 -> 视口右移 -> 画面内容左移（与现场实测"P 增大向右转"一致）
+//   tilt 增大 -> 视口下移
+void MockFrameSource::viewport(double& x0, double& y0, double& w, double& h) const {
+    const double pan  = ptz_ ? ptz_->pan()  : 180.0;
+    const double tilt = ptz_ ? ptz_->tilt() : 0.0;
+    const double zoom = ptz_ ? std::max(0.2, ptz_->zoom()) : 1.0;
+
+    w = static_cast<double>(sceneW_) * (view_.fovDeg / 360.0) / zoom;
+    h = w * static_cast<double>(view_.outH) / static_cast<double>(view_.outW);
+    if (h > sceneH_) { h = sceneH_; w = h * view_.outW / view_.outH; }
+
+    const double cx = pan / 360.0 * sceneW_;
+    const double cy = (tilt + 90.0) / 180.0 * sceneH_;
+
+    x0 = std::max(0.0, std::min(static_cast<double>(sceneW_) - w, cx - w * 0.5));
+    y0 = std::max(0.0, std::min(static_cast<double>(sceneH_) - h, cy - h * 0.5));
+}
+
+void MockFrameSource::renderTo(std::uint8_t* dst) {
+    double x0, y0, vw, vh;
+    viewport(x0, y0, vw, vh);
+
+    const int W = view_.outW, H = view_.outH;
+    for (int y = 0; y < H; ++y) {
+        int sy = static_cast<int>(y0 + (y + 0.5) * vh / H);
+        sy = sy < 0 ? 0 : (sy >= sceneH_ ? sceneH_ - 1 : sy);
+        const std::uint8_t* row  = scene_.data() + static_cast<std::size_t>(sy) * sceneW_;
+        std::uint8_t*       drow = dst + static_cast<std::size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            int sx = static_cast<int>(x0 + (x + 0.5) * vw / W);
+            sx = sx < 0 ? 0 : (sx >= sceneW_ ? sceneW_ - 1 : sx);
+            drow[x] = row[sx];
+        }
+    }
+}
+
+// 合成场景：低频噪声底 + 网格 + 中心高亮目标块。
+// 目标世界坐标固定 (sceneW/2, sceneH/2)，因此"收敛到 pan=180/tilt=0"是可断言的 ground truth。
+void MockFrameSource::buildScene(unsigned seed) {
+    scene_.assign(static_cast<std::size_t>(sceneW_) * sceneH_, 48);
+
+    std::uint32_t st = seed ? seed : 1u;
+    auto rnd = [&st]() { st = st * 1664525u + 1013904223u; return (st >> 16) & 0xFFFFu; };
+
+    // 8x8 块级噪声：直接逐像素随机的话，缩放后是雪花，找块与配准都不稳
+    constexpr int kCell = 8;
+    for (int y = 0; y < sceneH_; y += kCell) {
+        for (int x = 0; x < sceneW_; x += kCell) {
+            const auto v = static_cast<std::uint8_t>(40 + rnd() % 46);
+            const int ye = std::min(y + kCell, sceneH_);
+            const int xe = std::min(x + kCell, sceneW_);
+            for (int yy = y; yy < ye; ++yy) {
+                std::uint8_t* row = &scene_[static_cast<std::size_t>(yy) * sceneW_];
+                for (int xx = x; xx < xe; ++xx) row[xx] = v;
+            }
+        }
+    }
+    // 网格线：给画面提供结构，便于人眼确认"确实在平移"
+    for (int x = 0; x < sceneW_; x += 160)
+        for (int y = 0; y < sceneH_; ++y) scene_[static_cast<std::size_t>(y) * sceneW_ + x] = 25;
+    for (int y = 0; y < sceneH_; y += 160) {
+        std::uint8_t* row = &scene_[static_cast<std::size_t>(y) * sceneW_];
+        for (int x = 0; x < sceneW_; ++x) row[x] = 25;
+    }
+
+    // 目标：220x220 @ 灰度 210，内部 60x60 @ 250（偏心细节让质心更稳）
+    const int cx = sceneW_ / 2, cy = sceneH_ / 2;
+    const int half = 110;
+    for (int y = cy - half; y < cy + half; ++y) {
+        if (y < 0 || y >= sceneH_) continue;
+        std::uint8_t* row = &scene_[static_cast<std::size_t>(y) * sceneW_];
+        for (int x = cx - half; x < cx + half; ++x) {
+            if (x < 0 || x >= sceneW_) continue;
+            const bool inner = (x > cx - 30 && x < cx + 30 && y > cy - 30 && y < cy + 30);
+            row[x] = inner ? 250 : 210;
+        }
+    }
+}
+
+// PGM(P5) 灰度图：8 位无压缩，读真实照片只需 ffmpeg 转一下，无需引入图像库
+bool MockFrameSource::loadScene(const std::string& pgmPath) {
+    std::ifstream f(pgmPath, std::ios::binary);
+    if (!f) return false;
+
+    auto nextToken = [&f]() -> std::string {
+        std::string t;
+        while (f) {
+            int c = f.get();
+            if (c == '#') { while (f && c != '\n') c = f.get(); continue; }   // 跳过注释行
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c == EOF) return t;
+            t.push_back(static_cast<char>(c));
+            while (f) {
+                int d = f.peek();
+                if (d == ' ' || d == '\t' || d == '\r' || d == '\n' || d == EOF) break;
+                t.push_back(static_cast<char>(f.get()));
+            }
+            return t;
+        }
+        return t;
+    };
+
+    if (nextToken() != "P5") return false;
+    const int w = std::atoi(nextToken().c_str());
+    const int h = std::atoi(nextToken().c_str());
+    const int mx = std::atoi(nextToken().c_str());
+    if (w <= 8 || h <= 8 || mx <= 0 || mx > 255) return false;
+    f.get();                                  // 头部后的单个空白字节
+
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!f) return false;
+
+    scene_  = std::move(buf);
+    sceneW_ = w;
+    sceneH_ = h;
+    return true;
 }
 
 // ============================================================

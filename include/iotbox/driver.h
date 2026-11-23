@@ -308,11 +308,81 @@ public:
         tilt_.store(tilt, std::memory_order_relaxed);
         zoom_.store(zoom, std::memory_order_relaxed);
     }
+    // 只读姿态：供同层帧源按"相机看哪"裁画面(MockFrameSource)，以及闭环读回当前位置。
+    // 都是原子 load，可与 control() 的 store 并发。
+    double pan()  const { return pan_.load(std::memory_order_relaxed); }
+    double tilt() const { return tilt_.load(std::memory_order_relaxed); }
+    double zoom() const { return zoom_.load(std::memory_order_relaxed); }
 private:
     DeviceId id_ = 0;
     DeviceStatusCache cache_;
     std::atomic<double> pan_{0}, tilt_{0}, zoom_{0};    // 当前云台姿态; 跨线程共享 => 原子(aarch64 上 double 原子无锁)
     std::atomic<bool>   online_{false};
+};
+
+// ————————————————————————————————————————————————
+//  MockFrameSource：带"世界场景 + 视口"的模拟相机(挂在 PTZ 上)
+//
+//  与 IpcCameraDevice 只差一件事，但这件事决定闭环能不能成立：
+//    IpcCameraDevice 的每帧内容与位姿无关(只写帧序号)，转不转云台看到的都一样；
+//    MockFrameSource 的每帧都是从一张大场景里按当前 pan/tilt/zoom 裁出来的，
+//    所以"转云台 -> 画面平移"在这个设备内部真实发生，视觉伺服才有输入。
+//
+//  位姿只有一个来源(PtzDevice)，本类只读不写 —— 避免"设备各存一份姿态"的不一致。
+//  坐标系约定(与现场实测一致)：pan∈[0,360) 增大向右, tilt∈[-90,90] 增大向下, zoom 为倍数。
+// ————————————————————————————————————————————————
+class MockFrameSource final : public IDevice, public IFrameSource {
+public:
+    struct View {
+        int    outW   = 640;    // 输出帧宽(像素)
+        int    outH   = 360;    // 输出帧高
+        double fovDeg = 60.0;   // zoom=1 时的水平视场角(度)：决定"一屏占多少世界"
+    };
+
+    explicit MockFrameSource(PtzDevice* ptz);
+    explicit MockFrameSource(PtzDevice* ptz, const View& v);
+
+    DeviceId   id() const override { return id_; }
+    DeviceType type() const override { return DeviceType::CAMERA; }
+    int  open(const DeviceConfig& c) override;
+    int  configure(const JsonPtr&) override { return 0; }
+    int  read(ByteBufferView&, int) override { return 0; }
+    int  write(const void*, std::size_t) override { return -1; }
+    int  control(const Command&, JsonPtr) override { return 0; }
+    void close() override;
+    void heartbeat() override;
+    DeviceStatus status() const override { return cache_.snapshot(); }
+
+    bool grab(FrameHandle& out, int timeoutMs) override;      // 按当前位姿裁一帧写入池
+    bool release(const FrameHandle& h) override { pool_.release(h); return true; }
+    int  width()  const override { return view_.outW; }
+    int  height() const override { return view_.outH; }
+    int  fps()    const override { return 25; }
+
+    FrameBlockPool& pool() { return pool_; }                   // 帧本体留在 L3，上层只拿句柄
+
+    // 场景来源：默认程序生成(噪声纹理+网格+高亮目标，目标世界坐标已知，便于验收)；
+    // 也可 loadScene() 读 PGM(P5) 换成真实照片纹理。
+    void buildScene(unsigned seed = 7);
+    bool loadScene(const std::string& pgmPath);
+
+    int sceneWidth()  const { return sceneW_; }
+    int sceneHeight() const { return sceneH_; }
+    // 当前位姿对应的世界视口(左上角+宽高)，测试用它断言"画面确实随云台移动"
+    void viewport(double& x0, double& y0, double& w, double& h) const;
+
+private:
+    void renderTo(std::uint8_t* dst);
+
+    PtzDevice* ptz_ = nullptr;      // 非拥有：姿态唯一来源
+    View       view_;
+    FrameBlockPool pool_;           // 槽大小由 view_ 决定，故必须声明在 view_ 之后(初始化顺序)
+    std::vector<std::uint8_t> scene_;
+    int sceneW_ = 2560, sceneH_ = 1440;
+    DeviceId id_ = 0;
+    DeviceStatusCache cache_;
+    std::atomic<std::uint32_t> seq_{0};
+    std::atomic<bool> online_{false};
 };
 
 // 传感器(Modbus 等): 轮询寄存器 -> 物理量 -> 无锁快照
