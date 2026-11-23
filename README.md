@@ -55,9 +55,10 @@ cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake -DCMAKE_CXX_FL
 cmake --build build-arm -j
 ```
 
-`iotbox_demo` 三段演示：
+`iotbox_demo` 四段演示：
 
 - **A · 全链路**：装配根 `IotBox.boot/run/shutdown`，打印设备数、泵帧数、检测命中、告警数、事件落盘数，并生成 `iotbox_data_event.log` 供质量倒查；运行期演示把检测单元线程从 N 动态扩到 N+1。
+- **A2 · 预置位自动对齐**：mock 云台 + mock 场景相机跑视觉闭环，7 步把目标对准并拉近到 1.2 倍，产出 DRAFT 候选预置位（不覆盖正式表）。
 - **B · 帧池并发**：独立验证 `FrameBlockPool` 的 `acquire/retain/release` 引用计数归零回池，以及 `epoch` 复用后**陈旧句柄 release 被安全忽略（防 ABA）**。
 - **C · 直通看门狗**：`DirectLinkWatchdog` 慢调用触发降级（改走队列）→ 恢复后回切直通；此处不启动监控线程，由主线程手动 `tick()` 保证确定性。
 
@@ -69,6 +70,65 @@ cmake --build build-arm -j
 - 帧生命周期引用计数纪律：相机 `grab` 建帧 refs=1 → 流媒体 `retain` 入队后本地 `release`（净 refs=1）→ 检测消费后 `release`（归零回池）；`epoch` 保证被复用槽位的旧句柄操作全部作废。
 - `DirectLinkWatchdog`：p99 超阈值经 Schmitt 滞回降级到队列，回落后再回切，避免抖动。
 - 团队落地路径：先手写 SPSC 无锁环（内存序最小必修）→ 再块数组 → 后读 moodycamel/folly/boost/rte_ring；5 条硬规约进 code review。
+
+## 预置位自动对齐（视觉闭环，mock 可跑）
+
+### 为什么需要 MockFrameSource
+
+原实现里三处"恒等"把反馈链掐断了：`IpcCameraDevice::grab` 只往帧头写序号（画面与位姿无关）、
+`RockchipHal::npuRun` 按帧号奇偶返回**固定** bbox、`PtzDevice::control` 只存姿态不回写。
+三者互不相干，闭环无从成立。
+
+`MockFrameSource` 只做一件事：**每帧都从一张 2560×1440 的场景里按当前 pan/tilt/zoom 裁出来**。
+于是"转云台 → 画面平移 → 目标位置变化 → 误差变化"这条链在设备内部真实发生，
+视觉伺服才有输入。场景默认程序生成（目标世界坐标已知，可断言），也可 `loadScene()` 读 PGM 换真实照片。
+
+### 接线
+
+```
+IotBox::submitPresetAlign(task)
+  → InspectionOrchestrator::submitPresetAlign   (只写 pendingPresetAlign_，不碰巡检的 pending_)
+  → post(cmd/preset-align)
+  → runPresetAlign: start(控制器) + 推第一步
+  → onPresetAlignProgress: tick() 一次  ──┐
+  → post(evt/preset-align-progress) ←────┘  自投递，一步一轮
+  → 收敛/失败 → finishPresetAlign → PresetManager::addDraft(DRAFT) + evt/preset-align-result
+```
+
+**`tick()` 而不是 `start()` 跑完的原因**：`handleNow` 跑在编排者这个单线程 actor 上。
+真机上一步要 1~10 秒，若 `start()` 内部跑完整闭环，`cmd/inspection` 与 `evt/detect`
+会全部堵在输入队列里。tick 一步只做一次"取帧-算-动"，剩下交给自投递，
+期间编排者仍能处理别的消息；停机时队列一关，自投递自然停止，不需要额外的取消标志。
+
+### 期望输出
+
+```
+对齐结果: 成功   steps=7   相似度=0.975   残留=(+0.012, +0.000)
+最终位姿: pan=179.34  tilt=0.09  zoom=1.20
+候选预置位: draft-auto-1 （候选表 1 条 DRAFT，正式表未被覆盖）
+每步轨迹:
+  [ 0] ALIGNING err=(+0.302,+0.003)  pan= 150.00  zoom=0.60
+  [ 1] ALIGNING err=(+0.120,-0.003)  pan= 168.09  zoom=0.60
+  [ 2] ALIGNING err=(+0.048,+0.003)  pan= 175.31  zoom=0.60
+  [ 3] ALIGNING err=(+0.017,-0.003)  pan= 178.22  zoom=0.60
+  [ 4] ZOOMING  err=(+0.038,+0.000)  pan= 178.22  zoom=1.20
+  [ 5] ZOOMING  err=(+0.012,+0.000)  pan= 179.34  zoom=1.20
+  [ 6] ALIGNING err=(+0.012,+0.000)  pan= 179.34  zoom=1.20
+```
+
+### 这一版验证什么、不验证什么
+
+| 验证 | 不验证 |
+|---|---|
+| 控制流：状态机、自投递、停机、失败退出 | 控制律参数（mock 单步可预测，比例增益才有意义） |
+| 误差**符号**（写反会被"目标出画"或停滞检测拦下，不会转到限界） | 真实云台的到位确认（真机要靠帧间仿射判稳） |
+| 收敛判据（死区 + 连续稳定帧 + 最大步数） | 变倍闭环（mock 里 zoom 可直接设定，真机必须按实测脉宽表逼近） |
+| 候选预置位只进 DRAFT，不覆盖正式表 | 人工确认（当前无入口，需接表示层） |
+
+上真机时替换三件：`MockFrameSource` → 接 RTSP 的相机、`MockPresetAlignController` → 帧间仿射 + 实测脉宽表、
+`locate()` → 检测/配准输出。`PresetAlignController` 的接口与编排者一行不用改。**
+
+---
 
 ## RK3588/aarch64 并发加固（V1.1 修订）
 
