@@ -26,6 +26,14 @@ public:
 
     // 演示驱动
     void submitInspection(const InspectionTask& t);     // 下发一次巡检任务
+    void submitPresetAlign(const PresetAlignTask& t);   // 下发一次预置位自动对齐（视觉闭环）
+
+    // 对齐结果观测（demo 打印用；生产走 evt/preset-align-result 总线事件）
+    PresetAlignResult lastPresetAlignResult() const { return orchestrator_.lastPresetAlignResult(); }
+    PresetAlignPhase  presetAlignPhase()      const { return orchestrator_.presetAlignPhase(); }
+    std::size_t       presetCandidates()      const { return orchestrator_.presetCandidates(mockCamId_); }
+    DeviceId          mockCameraId()          const { return mockCamId_; }
+    DeviceId          mockPtzId()             const { return ptzId_; }
 
     // 观测计数器(验证端到端数据流动)
     std::size_t alarms()     const { return orchestrator_.alarms(); }
@@ -63,6 +71,11 @@ private:
 
     DeviceId camId_ = 0;               // 演示相机设备号
     DeviceId ptzId_ = 0;               // 演示云台设备号
+
+    // —— mock 视觉闭环（生产时换成真相机 + 真云台，控制器接口不变）——
+    DeviceId mockCamId_ = 0;
+    MockFrameSource* mockCamPtr_ = nullptr;                  // 非拥有：unique_ptr 归 DeviceManager
+    std::unique_ptr<MockPresetAlignController> align_;       // 控制器不是设备，不进设备表
 };
 
 } // namespace iotbox

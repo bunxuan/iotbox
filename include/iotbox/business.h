@@ -24,6 +24,7 @@
 #include "iotbox/runtime.h"
 #include "iotbox/driver.h"
 #include "iotbox/presentation.h"
+#include "iotbox/preset_align.h"
 
 namespace iotbox {
 
@@ -38,8 +39,16 @@ Detection   unpackDetection(const Message& m);
 // ————————————————————————————————————————————————
 //  巡检数据模型(JSON 可序列化)
 // ————————————————————————————————————————————————
-struct Preset   { std::string id; std::string name; double pan = 0, tilt = 0, zoom = 0; };  // 预置位
-struct Waypoint { DeviceId deviceId = 0; std::string presetId; int dwellMs = 3000; int frames = 3;
+// 预置位状态：自动对齐只能产出 DRAFT，绝不直接覆盖正式表。
+// 正式表里的预置位默认 CONFIRMED（手写配置/人工确认过的），语义不变。
+enum class PresetStatus { DRAFT, CONFIRMED };
+
+struct Preset {
+    std::string  id;
+    std::string  name;
+    double       pan = 0, tilt = 0, zoom = 0;
+    PresetStatus status = PresetStatus::CONFIRMED;
+};struct Waypoint { DeviceId deviceId = 0; std::string presetId; int dwellMs = 3000; int frames = 3;
                   JsonPtr focusParams; };                  // 巡检路径中的一个驻留点
 struct Route    { std::string id; std::vector<Waypoint> waypoints; };  // 一条巡检路线
 struct InspectionTask {
@@ -61,6 +70,12 @@ public:
     DeviceId ptzFor(DeviceId cam) const {                              // 查该相机对应云台(无则返回 0)
         auto it = camPtz_.find(cam); return it == camPtz_.end() ? 0 : it->second;
     }
+
+    // —— 自动对齐产出：只进 DRAFT 区，与正式表同表不同态，确认后才生效 ——
+    // 返回生成的候选 id；同名/同参数重复产出时复用已有 id，避免候选表无限膨胀。
+    std::string addDraft(DeviceId cam, const Preset& p);
+    bool        confirm(DeviceId cam, const std::string& id);
+    std::size_t candidateCount(DeviceId cam) const;
 private:
     std::unordered_map<DeviceId, std::vector<Preset>> table_;   // 预置位表
     std::unordered_map<DeviceId, DeviceId> camPtz_;             // 相机 -> 其云台设备
@@ -111,10 +126,26 @@ public:
     void bindPtz(DeviceId cam, DeviceId ptz)      { presets_.bindPtz(cam, ptz); }
     void addAlarmRule(const std::string& label, float minScore) { policy_.addRule(label, minScore); }
 
+    // —— 预置位自动对齐：与巡检并列的独立任务入口 ——
+    // 不塞进 runInspection 的原因：巡检状态机是 MOVING/CAPTURING/DETECTING(取几帧看有没有人)，
+    // 对齐状态机是 ALIGNING/ZOOMING/CONVERGED(一步步逼近目标)，两者的"进度"含义完全不同。
+    // 共用同一个编排者，是为了共用设备控制能力与消息入口，不是为了共用状态。
+    void              submitPresetAlign(const PresetAlignTask& t);
+    void              attachAlign(PresetAlignController* c) { align_ = c; }
+    PresetAlignPhase  presetAlignPhase() const { return alignPhase_; }
+    PresetAlignResult lastPresetAlignResult() const { return alignResult_; }
+    int               presetAlignSteps() const { return alignSteps_; }
+    std::size_t       presetCandidates(DeviceId cam) const { return presets_.candidateCount(cam); }
+
     InspPhase phase() const { return phase_; }
     std::size_t alarms() const { return alarmCount_; }
 private:
     void runInspection(const InspectionTask& t);          // 逐 waypoint 推进(demo 内同步驱动)
+
+    // —— 对齐推进：一次一步，自投递驱动；返回 false 表示已结束 ——
+    void runPresetAlign();                                // 第 0 步：起控制器 + 投递首条 progress
+    void onPresetAlignProgress();                         // 第 N 步：tick + 继续投递 / 收尾
+    void finishPresetAlign(const PresetAlignResult& r);    // 落候选预置位 + 发布结果
 
     UnitId        id_ = 0;
     RuntimeManager* rt_ = nullptr;
@@ -124,15 +155,26 @@ private:
     DetectUnit*     detect_ = nullptr;
     DeviceControlService* control_ = nullptr;
     StorageUnit*    evStore_ = nullptr;        // 事件落盘单元
+    PresetAlignController* align_ = nullptr;   // 非拥有：装配根注入
 
     PresetManager      presets_;
     StreamParamManager streamParams_;
     PolicyEngine       policy_;
 
-    InspectionTask pending_;                // 当前正在执行的巡检任务(submitTask 暂存, 不入队序列化)
+    // 两类任务各自的 pending 槽：submit 只写自己的槽，互不覆盖。
+    // 注意：这是"一次只跑一个同类任务"的简化，不做 taskId 排队(真机接外部下发时应改成队列)。
+    InspectionTask  pending_;                 // 巡检任务
+    PresetAlignTask pendingPresetAlign_;      // 对齐任务（提交槽）
+    // 运行槽：runPresetAlign 时从提交槽固化。否则运行期再 submit 一次，
+    // 正在跑的这次会在收尾时读到新任务的 presetName/cameraId，产出错的候选。
+    PresetAlignTask runningPresetAlign_;
 
     InspPhase  phase_ = InspPhase::IDLE;
     std::size_t alarmCount_ = 0;
+
+    PresetAlignPhase  alignPhase_ = PresetAlignPhase::IDLE;
+    PresetAlignResult alignResult_;
+    int               alignSteps_ = 0;
 };
 
 // ————————————————————————————————————————————————

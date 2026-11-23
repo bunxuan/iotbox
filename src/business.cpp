@@ -3,6 +3,8 @@
 #include "iotbox/data.h"     // StorageUnit 的 post 在编排联动里被调用, 需要其完整定义
 
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace iotbox {
@@ -63,6 +65,46 @@ bool PresetManager::gotoPreset(DeviceId, const std::string&) {
     return true;
 }
 
+// —— 候选预置位：自动对齐的产物只能落在这里，进不了正式表 ——
+std::string PresetManager::addDraft(DeviceId cam, const Preset& p) {
+    auto& v = table_[cam];
+
+    // 同一机位重复产出的候选复用已有 id：否则每跑一次对齐就多一条，候选表很快没法看
+    for (const auto& e : v) {
+        if (e.status == PresetStatus::DRAFT && e.name == p.name &&
+            std::fabs(e.pan - p.pan) < 0.5 &&
+            std::fabs(e.tilt - p.tilt) < 0.5 &&
+            std::fabs(e.zoom - p.zoom) < 0.05) {
+            return e.id;
+        }
+    }
+
+    Preset np = p;
+    np.status = PresetStatus::DRAFT;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "draft-%s-%zu", p.name.c_str(), v.size() + 1);
+    np.id = buf;
+    v.push_back(np);
+    return np.id;
+}
+
+bool PresetManager::confirm(DeviceId cam, const std::string& id) {
+    auto it = table_.find(cam);
+    if (it == table_.end()) return false;
+    for (auto& e : it->second) {
+        if (e.id == id) { e.status = PresetStatus::CONFIRMED; return true; }
+    }
+    return false;
+}
+
+std::size_t PresetManager::candidateCount(DeviceId cam) const {
+    auto it = table_.find(cam);
+    if (it == table_.end()) return 0;
+    std::size_t n = 0;
+    for (const auto& e : it->second) if (e.status == PresetStatus::DRAFT) ++n;
+    return n;
+}
+
 bool StreamParamManager::configureSource(DeviceId, const JsonPtr&) { return true; }
 
 void PolicyEngine::addRule(const std::string& label, float minScore) { rules_.push_back(Rule{label, minScore}); }
@@ -92,12 +134,94 @@ void InspectionOrchestrator::submitTask(const InspectionTask& t) {
     Task msg; msg.type = MsgType::COMMAND; msg.payload.topic = "cmd/inspection";
     post(msg);                                 // 触发: 投进编排者自身输入队列
 }
+
+// ==================================================================
+//  预置位自动对齐 —— 独立任务入口
+//
+//  形状和 submitTask 一样(暂存 + 投一条 topic 触发)，但状态机完全是另一套：
+//    巡检:   MOVING -> CAPTURING -> DETECTING (取 N 帧看有没有目标)
+//    对齐:   ALIGNING -> ZOOMING -> CONVERGED (一步步逼近，每步由上一帧的结果决定)
+//  共用编排者只是为了共用设备控制与消息入口，不是为了共用状态。
+// ==================================================================
+void InspectionOrchestrator::submitPresetAlign(const PresetAlignTask& t) {
+    pendingPresetAlign_ = t;                   // 只写自己的槽，不碰 pending_
+    Task msg; msg.type = MsgType::COMMAND; msg.payload.topic = "cmd/preset-align";
+    post(msg);
+}
+
+void InspectionOrchestrator::runPresetAlign() {
+    alignSteps_  = 0;
+    alignResult_ = PresetAlignResult{};
+    runningPresetAlign_ = pendingPresetAlign_;  // 固化本次任务，避免运行期再 submit 把参数换掉
+
+    if (!align_) {
+        PresetAlignResult r;
+        r.reason = "未注入 PresetAlignController";
+        finishPresetAlign(r);
+        return;
+    }
+
+    alignPhase_ = PresetAlignPhase::ALIGNING;
+    align_->start(runningPresetAlign_);
+    onPresetAlignProgress();                    // 先同步推第一步，省一次空投递
+}
+
+// 一次一步：tick 只做"取一帧 -> 算误差 -> 动一下"，绝不阻塞。
+// 之所以不让控制器一把跑完：本函数跑在编排者(单线程 actor)上，
+// 一把跑完的话 cmd/inspection 与 evt/detect 会全部堵在输入队列里。
+void InspectionOrchestrator::onPresetAlignProgress() {
+    if (!align_) return;
+
+    PresetAlignObservation obs;
+    if (align_->tick(obs)) {
+        ++alignSteps_;
+        alignPhase_ = obs.phase;
+
+        // 进度只发布、不等待：接前端/日志时订阅这个 topic，闭环不因消费者慢而变慢
+        Event e;
+        e.type = MsgType::EVENT;
+        e.payload.topic = "evt/preset-align-progress";
+        if (bus_) bus_->publish(e);
+
+        Task next;
+        next.type = MsgType::EVENT;
+        next.payload.topic = "evt/preset-align-progress";
+        post(next);                             // 自投递：下一轮由 actor 自己取
+        return;
+    }
+
+    finishPresetAlign(align_->result());
+}
+
+void InspectionOrchestrator::finishPresetAlign(const PresetAlignResult& r) {
+    alignResult_ = r;
+    alignPhase_  = r.ok ? PresetAlignPhase::CONVERGED : PresetAlignPhase::FAILED;
+
+    // 只在成功时产出候选，且只进 DRAFT —— 正式预置位必须由上层/人工确认后覆盖
+    if (r.ok && !runningPresetAlign_.presetName.empty()) {
+        Preset np;
+        np.name = runningPresetAlign_.presetName;
+        np.pan  = r.pan;
+        np.tilt = r.tilt;
+        np.zoom = r.zoom;
+        alignResult_.candidatePresetId = presets_.addDraft(runningPresetAlign_.cameraId, np);
+    }
+
+    Event e;
+    e.type = MsgType::EVENT;
+    e.payload.topic = r.ok ? "evt/preset-align-result" : "evt/preset-align-failed";
+    if (bus_) bus_->publish(e);
+}
 void InspectionOrchestrator::handleNow(Task& t) {
     const std::string& topic = t.payload.topic;
     if (topic == "cmd/inspection") {
         runInspection(pending_);
     } else if (topic == "evt/detect") {
         onDetection(unpackDetection(t));       // 检测回流 -> 判定联动
+    } else if (topic == "cmd/preset-align") {
+        runPresetAlign();                      // 预置位对齐：独立状态机，与巡检互不干扰
+    } else if (topic == "evt/preset-align-progress") {
+        onPresetAlignProgress();               // 自投递推进：一次一步
     }
 }
 void InspectionOrchestrator::runInspection(const InspectionTask& t) {

@@ -21,15 +21,24 @@ void IotBox::boot(const JsonPtr& config, PlatformId soc) {
     storageLog_.configure(ps.storageLog);
 
     // 3) L3 虚拟设备：手动注册以保留具体类型指针(相机=帧源+帧池的拥有者)
-    camId_ = 1001; ptzId_ = 2001;
+    camId_ = 1001; ptzId_ = 2001; mockCamId_ = 1003;
     const DeviceId sensorId = 3001;
     auto cam = std::make_unique<IpcCameraDevice>();
     { DeviceConfig c; c.id = camId_; c.name = "cam-01"; c.type = DeviceType::CAMERA; cam->open(c); }
     IpcCameraDevice* camPtr = cam.get();                 // 记下裸指针(unique_ptr 稍后 move 进注册表)
     devices_.registerDevice(std::move(cam));
 
+    // 云台先建：mock 场景相机要按它的位姿裁画面，依赖方向是"帧源读云台"，不能反过来
+    PtzDevice* ptzPtr = nullptr;
     { auto p = std::make_unique<PtzDevice>(); DeviceConfig c; c.id = ptzId_; c.name = "ptz-01";
-      c.type = DeviceType::PTZ; p->open(c); devices_.registerDevice(std::move(p)); }
+      c.type = DeviceType::PTZ; p->open(c); ptzPtr = p.get(); devices_.registerDevice(std::move(p)); }
+
+    // mock 场景相机：帧内容随 ptz 位姿真实变化，视觉闭环靠它当"传感器"。
+    // 生产替换 = 换成接 RTSP 的相机（实现同一 IFrameSource），控制器与编排一行不改。
+    { auto m = std::make_unique<MockFrameSource>(ptzPtr);
+      DeviceConfig c; c.id = mockCamId_; c.name = "mock-cam"; c.type = DeviceType::CAMERA;
+      m->open(c); mockCamPtr_ = m.get(); devices_.registerDevice(std::move(m)); }
+
     { auto s = std::make_unique<SensorDevice>(); DeviceConfig c; c.id = sensorId; c.name = "sensor-01";
       c.type = DeviceType::SENSOR; s->open(c); devices_.registerDevice(std::move(s)); }
 
@@ -62,6 +71,11 @@ void IotBox::boot(const JsonPtr& config, PlatformId soc) {
     detect_.attach(&pool, &hal_, &orchestrator_, camId_);       // 多线程推理 -> 结果回流编排
     control_.attach(&devices_);                                 // 控制 -> 注册表取设备
     orchestrator_.attach(runtime_, &devices_, &bus_, &stream_, &detect_, &control_, &storageLog_);
+
+    // 8b) 预置位对齐控制器：只认 IFrameSource / FrameBlockPool / PtzDevice 三个 L3 契约。
+    //     它不上设备表(不是设备)，也不进 WorkerUnit(不占线程)，纯粹是编排者手里的一件"工具"。
+    align_.reset(new MockPresetAlignController(mockCamPtr_, &mockCamPtr_->pool(), ptzPtr));
+    orchestrator_.attachAlign(align_.get());
 
     // 9) 编排策略与预置位(演示一条两点路线)
     orchestrator_.addAlarmRule("person", 0.6f);
@@ -96,6 +110,10 @@ void IotBox::run() {
 
 void IotBox::submitInspection(const InspectionTask& t) {
     orchestrator_.submitTask(t);   // 直接投递(与外部经总线 cmd/inspection 两条入口殊途同归)
+}
+
+void IotBox::submitPresetAlign(const PresetAlignTask& t) {
+    orchestrator_.submitPresetAlign(t);   // 与巡检同一入口层，但走独立状态机
 }
 
 // ============================================================

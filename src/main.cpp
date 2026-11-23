@@ -68,6 +68,45 @@ int main() {
     std::this_thread::sleep_for(300ms);
     std::printf("追加一次巡检后 检测累计: %zu, 告警累计: %zu\n", box.detections(), box.alarms());
 
+    // ==================================================================
+    hr("A2. 预置位自动对齐（视觉闭环 / mock 云台 + mock 场景相机）");
+    // ==================================================================
+    std::printf("注：上面「设备数」3→4 是新增了 mock 场景相机(id=1003)，巡检链路本身未改。\n");
+    // 链路：cmd/preset-align -> runPresetAlign -> 控制器 tick(取一帧->找目标->算误差->转云台)
+    //       -> 自投递下一步 -> 收敛 -> addDraft(候选预置位) -> evt/preset-align-result
+    // 与巡检完全独立：不写 alarmCount，不进 PolicyEngine，不碰 evt/detect。
+    {
+        PresetAlignTask at;
+        at.cameraId   = box.mockCameraId();
+        at.ptzId      = box.mockPtzId();
+        at.presetName = "auto";
+        at.startPan   = 150.0f;     // 起始机位偏离目标 30°（目标在世界坐标 180° 处）
+        at.startTilt  = 0.0f;
+        at.startZoom  = 0.6f;       // 先广角把目标圈进画面，再拉到 1.2 倍
+        at.targetZoom = 1.2f;
+        at.maxSteps   = 12;
+        at.posTol     = 0.03f;
+        box.submitPresetAlign(at);
+
+        std::this_thread::sleep_for(300ms);   // 每步只是一次投递，10 步在毫秒级完成
+
+        const PresetAlignResult r = box.lastPresetAlignResult();
+        std::printf("\n对齐结果: %s   steps=%d   相似度=%.3f   残留=(%+.3f, %+.3f)\n",
+                    r.ok ? "成功" : "失败", r.steps, r.similarity, r.residualX, r.residualY);
+        std::printf("最终位姿: pan=%.2f  tilt=%.2f  zoom=%.2f\n", r.pan, r.tilt, r.zoom);
+        std::printf("候选预置位: %s （候选表 %zu 条 DRAFT，正式表未被覆盖）\n",
+                    r.candidatePresetId.c_str(), box.presetCandidates());
+        if (!r.ok) std::printf("失败原因: %s\n", r.reason.c_str());
+
+        std::printf("每步轨迹:\n");
+        for (const PresetAlignObservation& o : r.traj) {
+            std::printf("  [%2d] %-8s err=(%+.3f,%+.3f)  pan=%7.2f  zoom=%.2f\n",
+                        o.step,
+                        o.phase == PresetAlignPhase::ZOOMING ? "ZOOMING" : "ALIGNING",
+                        o.errX, o.errY, o.pan, o.zoom);
+        }
+    }
+
     box.shutdown();
 
     // ==================================================================

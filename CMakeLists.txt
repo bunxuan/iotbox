@@ -27,6 +27,7 @@ add_library(iotbox STATIC
     src/driver.cpp
     src/presentation.cpp
     src/business.cpp
+    src/preset_align.cpp
     src/data.cpp
     src/iotbox.cpp
 )
