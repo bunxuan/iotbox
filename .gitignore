@@ -1,0 +1,24 @@
+# 构建产物
+build/
+build-arm/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.o
+*.a
+*.so
+
+# Office 临时锁文件（仓库里那两个 ~$*.docx 不能进版本库）
+~$*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# demo 运行产物
+iotbox_data_*
+captures/
+mock_*.jpg
+scene_*.pgm

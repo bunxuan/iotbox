@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>对准测试 · 只读（不动云台）</title>
+<script src="./mpegts.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #14161a; color: #d8dce3; font: 14px/1.6 "Microsoft YaHei", system-ui, sans-serif; }
+  .bar { display: flex; gap: 10px; align-items: center; padding: 10px 16px; background: #1c1f25; border-bottom: 1px solid #2b3038; flex-wrap: wrap; }
+  .bar input { background: #12141a; color: #d8dce3; border: 1px solid #333a45; border-radius: 6px; padding: 6px 9px; font-size: 13px; }
+  .bar input.wide { width: 210px; }
+  button { background: #2a5f9e; color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  button.ghost { background: #2b3038; }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin-left: auto; font-size: 12px; color: #8b93a1; }
+  .pad { display: flex; align-items: center; gap: 8px; padding: 8px 16px 0; flex-wrap: wrap; }
+  .pad button { width: 46px; height: 38px; padding: 0; border-radius: 6px; background: #23272e; color: #d8dce3; border: 1px solid #3a4048; font-size: 17px; user-select: none; }
+  .pad button:active, .pad button.on { background: #2f6fd0; border-color: #4a8be0; color: #fff; }
+  .padlabel { color: #7d8794; font-size: 12px; margin-right: 4px; }
+  .wrap { display: flex; gap: 16px; padding: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .stage { position: relative; background: #000; border: 1px solid #2b3038; border-radius: 8px; overflow: hidden; line-height: 0; flex: 1 1 520px; max-width: 960px; width: 100%; }
+  #vid { display: block; width: 100%; height: auto; }
+  #cv { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  .panel { flex: 1 1 380px; max-width: 440px; background: #1c1f25; border: 1px solid #2b3038; border-radius: 8px; padding: 14px 16px; }
+  .panel h3 { margin: 0 0 10px; font-size: 13px; font-weight: 500; color: #8b93a1; letter-spacing: .5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td { padding: 5px 0; border-bottom: 1px solid #262b33; vertical-align: top; }
+  td:first-child { color: #8b93a1; width: 132px; }
+  td:last-child { font-family: Consolas, monospace; color: #e6e9ef; }
+  .warn { color: #e8b04b; }
+  .ok { color: #63b37a; }
+  .hint { margin-top: 12px; font-size: 12px; color: #6f7786; line-height: 1.7; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 4px; background: #2b3038; font-size: 11px; color: #9aa3b2; }
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <input id="dev" class="wide" value="05740102011111102101" placeholder="设备编号">
+  <input id="ch" class="wide" value="34020000001320000001" placeholder="通道编号">
+  <button id="btnStart">起流</button>
+  <button id="btnStop" class="ghost" disabled>停流</button>
+  <button id="btnClear" class="ghost" disabled>清除选框</button>
+  <button id="btnAlign" disabled>自动对准</button>
+  <span id="status">未连接</span>
+</div>
+
+<div class="pad">
+  <span class="padlabel">按住控制</span>
+  <button data-cmd="ptzUp">↑</button>
+  <button data-cmd="ptzLeft">←</button>
+  <button data-cmd="ptzZoomIn">＋</button>
+  <button data-cmd="ptzZoomOut">－</button>
+  <button data-cmd="ptzRight">→</button>
+  <button data-cmd="ptzDown">↓</button>
+  <button data-cmd="ptzStop" style="background:#3a2a2a;border-color:#5a3a3a">■ 停</button>
+  <button id="btnHome" style="width:auto;padding:0 12px;background:#2b4a35;border-color:#3a6a4a">⌂ 回预置位1</button>
+  <button id="btnRec" style="width:auto;padding:0 12px;background:#7a2b2b;border-color:#a33">● 开始录制</button>
+  <button id="btnLive" style="width:auto;padding:0 12px">◎ 实时读数</button>
+  <span id="ptv" style="margin-left:10px;color:#4fd18b;font-size:15px;font-family:Consolas,monospace"></span>
+  <span id="ptzcnt" style="margin-left:10px;color:#8a93a3;font-size:12px"></span>
+</div>
+
+<div class="wrap">
+  <div class="stage" id="stage">
+    <video id="vid" muted playsinline></video>
+    <canvas id="cv"></canvas>
+  </div>
+
+  <div class="panel">
+    <h3>框选结果（本页不发任何云台指令）</h3>
+    <table>
+      <tr><td>画面尺寸</td><td id="r-size">—</td></tr>
+      <tr><td>框（画面坐标）</td><td id="r-box">—</td></tr>
+      <tr><td>归一化 0–1</td><td id="r-norm">—</td></tr>
+      <tr><td>换算到 1920×1080</td><td id="r-hd">—</td></tr>
+      <tr><td>中心偏移 dx / dy</td><td id="r-d">—</td></tr>
+      <tr><td>占画面宽 / 高</td><td id="r-pct">—</td></tr>
+      <tr><td>假设步长</td><td><input id="step" value="8" style="width:64px;background:#12141a;color:#d8dce3;border:1px solid #333a45;border-radius:4px;padding:2px 6px"> px / 步</td></tr>
+      <tr><td>估算步数</td><td id="r-steps">—</td></tr>
+      <tr><td>放大倍数</td><td><input id="fill" value="1.2" style="width:64px;background:#12141a;color:#d8dce3;border:1px solid #333a45;border-radius:4px;padding:2px 6px"> 相对选框放大倍率（0.5–2.5）</td></tr>
+      <tr><td>状态</td><td id="r-state" class="warn">未框选</td></tr>
+    </table>
+    <div class="hint">
+      <span class="tag">闭环</span> 「自动对准」会真的转云台，结束后自动回预置位 1。<br>
+      拖拽画框；松开后自动计算。步长是假设值，真机步长未知。
+    </div>
+    <div id="logbox" style="margin-top:12px;height:150px;overflow:auto;background:#12141a;border:1px solid #262b33;border-radius:6px;padding:8px 10px;font:12px/1.7 Consolas,monospace;color:#9aa3b2;white-space:pre-wrap;">（等待操作）</div>
+    <div id="shotbox" style="margin-top:10px;"></div>
+  </div>
+</div>
+
+<script>
+const API = 'http://localhost:9005/yongyao-intelligent';
+const vid = document.getElementById('vid');
+const cv  = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const stage = document.getElementById('stage');
+const statusEl = document.getElementById('status');
+
+let token = null;
+let player = null;
+let dragging = false, startPt = null, box = null, vw = 960, vh = 540;
+
+async function getToken() {
+  if (token) return token;
+  const r = await fetch(`${API}/common/login?username=yykj&password=yykj@2024`);
+  const j = await r.json();
+  if (j.code !== 0) throw new Error('登录失败: ' + j.msg);
+  token = j.data;
+  return token;
+}
+
+function autoResize() {
+  vw = vid.videoWidth || 960;
+  vh = vid.videoHeight || 540;
+  vid.width = vw; vid.height = vh;
+  cv.width = vw; cv.height = vh;
+  document.getElementById('r-size').textContent = `${vw} × ${vh}`;
+  draw();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, vw, vh);
+  // 中心十字
+  ctx.strokeStyle = 'rgba(120,200,255,.55)'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(vw / 2 - 14, vh / 2); ctx.lineTo(vw / 2 + 14, vh / 2);
+  ctx.moveTo(vw / 2, vh / 2 - 14); ctx.lineTo(vw / 2, vh / 2 + 14);
+  ctx.stroke();
+  if (!box) return;
+  ctx.strokeStyle = '#ff5c5c'; ctx.lineWidth = 2;
+  ctx.strokeRect(box.x, box.y, box.w, box.h);
+  ctx.fillStyle = '#ff5c5c'; ctx.font = '13px Consolas';
+  ctx.fillText(`${Math.round(box.w)}×${Math.round(box.h)}`, box.x + 2, Math.max(14, box.y - 5));
+}
+
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (vw / r.width), y: (e.clientY - r.top) * (vh / r.height) };
+}
+
+cv.addEventListener('mousedown', e => {
+  if (!player) return;
+  dragging = true; startPt = pos(e); box = null;
+});
+cv.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const p = pos(e);
+  box = {
+    x: Math.min(startPt.x, p.x), y: Math.min(startPt.y, p.y),
+    w: Math.abs(p.x - startPt.x), h: Math.abs(p.y - startPt.y)
+  };
+  draw();
+});
+cv.addEventListener('mouseup', () => {
+  if (!dragging) return;
+  dragging = false;
+  if (box && box.w > 6 && box.h > 6) report(); else { box = null; draw(); }
+});
+
+function report() {
+  const { x, y, w, h } = box;
+  const dx = (x + w / 2) - vw / 2;
+  const dy = (y + h / 2) - vh / 2;
+  const pctW = w / vw * 100, pctH = h / vh * 100;
+  const step = Math.max(1, parseFloat(document.getElementById('step').value) || 8);
+
+  const $ = id => document.getElementById(id);
+  $('r-box').textContent  = `${Math.round(x)}, ${Math.round(y)}, ${Math.round(x + w)}, ${Math.round(y + h)}`;
+  $('r-norm').textContent = `${(x/vw).toFixed(4)}, ${(y/vh).toFixed(4)}, ${((x+w)/vw).toFixed(4)}, ${((y+h)/vh).toFixed(4)}`;
+  $('r-hd').textContent   = `${Math.round(x/vw*1920)}, ${Math.round(y/vh*1080)}, ${Math.round((x+w)/vw*1920)}, ${Math.round((y+h)/vh*1080)}`;
+  $('r-d').textContent    = `${dx >= 0 ? '+' : ''}${Math.round(dx)} / ${dy >= 0 ? '+' : ''}${Math.round(dy)}`;
+  $('r-pct').textContent  = `${pctW.toFixed(1)}% / ${pctH.toFixed(1)}%`;
+  $('r-steps').textContent = `水平 ${(Math.abs(dx)/step).toFixed(1)} 步（往${dx > 0 ? '右' : '左'}），垂直 ${(Math.abs(dy)/step).toFixed(1)} 步（往${dy > 0 ? '下' : '上'}）`;
+  const st = $('r-state');
+  st.className = 'ok';
+  st.textContent = '已计算（未执行）';
+  document.getElementById('btnAlign').disabled = false;
+}
+
+document.getElementById('step').addEventListener('input', () => { if (box) report(); });
+
+document.getElementById('btnClear').onclick = () => { box = null; draw(); document.getElementById('r-state').textContent = '未框选'; document.getElementById('r-state').className = 'warn'; document.getElementById('btnAlign').disabled = true; };
+
+let pollTimer = null;
+function renderLog(lines) {
+  const el = document.getElementById('logbox');
+  el.textContent = lines.join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+document.getElementById('btnAlign').onclick = async () => {
+  if (!box) return;
+  const btn = document.getElementById('btnAlign');
+  btn.disabled = true;
+  document.getElementById('r-state').textContent = '对准中…';
+  document.getElementById('r-state').className = 'warn';
+  try {
+    const r = await fetch('/align', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ box: [box.x, box.y, box.x + box.w, box.y + box.h], zoom: parseFloat(document.getElementById('fill').value) || 1.2 })
+    });
+    const j = await r.json();
+    if (!j.started) throw new Error(j.error || '启动失败');
+  } catch (e) {
+    document.getElementById('logbox').textContent = '启动失败：' + e.message;
+    btn.disabled = false;
+    return;
+  }
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    try {
+      const s = await (await fetch('/status')).json();
+      renderLog(s.log || []);
+      if (!s.running && s.result) {
+        clearInterval(pollTimer);
+        const res = s.result;
+        const el = document.getElementById('r-state');
+        el.className = res.ok ? 'ok' : 'warn';
+        el.textContent = `${res.ok ? '已出图' : '未出图'} · ${res.reason} · ${res.rounds} 步`
+          + (res.sim ? ` · 相似度 ${res.sim.toFixed(2)}` : '');
+        const sb = document.getElementById('shotbox');
+        sb.innerHTML = (res.ok && res.saved)
+          ? `<img src="/captures/${res.saved}" style="width:100%;border:1px solid #2b3038;border-radius:6px;display:block">`
+          : '';
+        btn.disabled = false;
+      }
+    } catch (e) { /* 忽略单次轮询失败 */ }
+  }, 1200);
+};
+
+document.getElementById('btnStart').onclick = () => startStream();
+
+async function startStream() {
+  const dev = document.getElementById('dev').value.trim();
+  const ch  = document.getElementById('ch').value.trim();
+  const btn = document.getElementById('btnStart');
+  btn.disabled = true; statusEl.textContent = '登录中…';
+  try {
+    const t = await getToken();
+    statusEl.textContent = '取流地址…';
+    const r = await fetch(`${API}/device/startStreamUrl?deviceSerial=${dev}&channelSerial=${ch}`, { headers: { Authorization: t } });
+    const j = await r.json();
+    if (j.code !== 0) throw new Error(j.msg || '取流失败');
+    statusEl.textContent = '连接流…';
+    if (player) { try { player.destroy(); } catch (e) {} player = null; }
+    player = mpegts.createPlayer({ type: 'flv', isLive: true, url: j.data });
+    player.attachMediaElement(vid);
+    player.on(mpegts.Events.ERROR, (t2, d) => { statusEl.textContent = '流错误: ' + d; });
+    player.load();
+    await player.play().catch(() => {});
+    statusEl.textContent = '已连接';
+    document.getElementById('btnStop').disabled = false;
+    document.getElementById('btnClear').disabled = false;
+  } catch (e) {
+    statusEl.textContent = '失败: ' + e.message;
+    btn.disabled = false;
+  }
+}
+
+vid.addEventListener('canplay', () => {
+  if (vid.paused) vid.play().catch(() => {});
+});
+vid.addEventListener('playing', () => {
+  if (document.getElementById('status').textContent !== '已连接') {
+    document.getElementById('status').textContent = '已连接';
+  }
+});
+
+window.addEventListener('load', () => {
+  statusEl.textContent = '自动连接中…';
+  setTimeout(() => startStream(), 300);
+});
+
+// ---- 云台控制按板：按住持续发，松开立即停 ----
+(function () {
+  let timer = null, cnt = 0, cur = null;
+  const badge = () => document.getElementById('ptzcnt');
+
+  async function send(cmd) {
+    try {
+      const r = await fetch('/ptz', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cmd })
+      });
+      const j = await r.json();
+      if (!j.ok) badge().textContent = '失败: ' + (j.error || '');
+      return j.ok;
+    } catch (e) {
+      badge().textContent = '网络错误';
+      return false;
+    }
+  }
+
+  function start(cmd) {
+    if (!cmd || cmd === 'ptzStop') { send('stop'); return; }
+    cur = cmd;
+    cnt = 0;
+    badge().textContent = '按住中…';
+    if (typeof markOp === 'function') markOp('按下 ' + cmd);
+    const tick = async () => {
+      const ok = await send(cmd);
+      cnt++;
+      badge().textContent = `已发 ${cnt} 条 ${ok ? '' : '(失败)'}`;
+    };
+    tick();
+    timer = setInterval(tick, 120);
+  }
+
+  function stop() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (cur) { send('stop'); if (typeof markOp === 'function') markOp('松开 ' + cur + '（共 ' + cnt + ' 条）'); cur = null; }
+    document.querySelectorAll('.pad button').forEach(b => b.classList.remove('on'));
+  }
+
+  document.querySelectorAll('.pad button').forEach(btn => {
+    const cmd = btn.dataset.cmd;
+    btn.addEventListener('mousedown', e => { e.preventDefault(); btn.classList.add('on'); start(cmd); });
+    btn.addEventListener('mouseup', stop);
+    btn.addEventListener('mouseleave', stop);
+    btn.addEventListener('touchstart', e => { e.preventDefault(); btn.classList.add('on'); start(cmd); });
+    btn.addEventListener('touchend', stop);
+  });
+  window.addEventListener('blur', stop);
+})();
+
+// ---- 每秒把当前画面传给服务端，供外部量测 ----
+(function () {
+  const cv = document.createElement('canvas');
+  setInterval(() => {
+    const v = document.getElementById('vid');
+    if (!v.videoWidth) return;
+    cv.width = v.videoWidth; cv.height = v.videoHeight;
+    cv.getContext('2d').drawImage(v, 0, 0);
+    fetch('/frame', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ img: cv.toDataURL('image/jpeg', 0.85) })
+    }).catch(() => {});
+  }, 300);
+})();
+
+// ---- 回预置位 ----
+document.getElementById('btnHome').addEventListener('click', async () => {
+  const b = document.getElementById('ptzcnt');
+  b.textContent = '回位中…';
+  try {
+    const r = await fetch('/preset', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: 1 })
+    });
+    const j = await r.json();
+    b.textContent = j.ok ? '已回预置位 1' : ('回位失败: ' + (j.error || ''));
+  } catch (e) {
+    b.textContent = '回位失败';
+  }
+});
+
+// ---- 录制：摄像头画面 + 操作叠加 ----
+let recState = { on: false, rec: null, chunks: [], timer: null, ops: [] };
+
+function opText() {
+  const last = recState.ops[recState.ops.length - 1];
+  return last ? last : '（无操作）';
+}
+
+document.getElementById('btnRec').addEventListener('click', () => {
+  const btn = document.getElementById('btnRec');
+  const v = document.getElementById('vid');
+  if (!recState.on) {
+    if (!v.videoWidth) { alert('画面还没出来，等起流后再录'); return; }
+    const cv = document.createElement('canvas');
+    cv.width = v.videoWidth; cv.height = v.videoHeight;
+    const ctx = cv.getContext('2d');
+    const stream = cv.captureStream(15);
+    let rec;
+    try {
+      rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
+    } catch (e) {
+      rec = new MediaRecorder(stream);
+    }
+    recState.rec = rec; recState.chunks = []; recState.ops = []; recState.on = true;
+    rec.ondataavailable = e => { if (e.data.size) recState.chunks.push(e.data); };
+    rec.onstop = () => {
+      const blob = new Blob(recState.chunks, { type: 'video/webm' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      a.download = 'rec_' + ts + '.webm';
+      a.click();
+      recState.on = false;
+      btn.textContent = '● 开始录制';
+      btn.style.background = '#7a2b2b';
+    };
+    rec.start(1000);
+    recState.timer = setInterval(() => {
+      ctx.drawImage(v, 0, 0, cv.width, cv.height);
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, 0, cv.width, 40);
+      ctx.fillStyle = '#33ff88';
+      ctx.font = 'bold 20px Consolas, monospace';
+      ctx.fillText(opText(), 12, 27);
+      if (window.__latestPT) {
+        ctx.fillStyle = '#ffcc00';
+        ctx.font = 'bold 22px Consolas, monospace';
+        ctx.fillText(window.__latestPT, cv.width - 300, 27);
+      }
+      ctx.fillStyle = '#ff6666';
+      ctx.font = 'bold 20px Consolas, monospace';
+      ctx.fillText('REC', cv.width - 70, 27);
+    }, 1000 / 15);
+    btn.textContent = '■ 停止并保存';
+    btn.style.background = '#2f6fd0';
+  } else {
+    clearInterval(recState.timer);
+    recState.rec.stop();
+  }
+});
+
+function markOp(text) {
+  if (!recState.on) return;
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  recState.ops.push(`${t}  ${text}`);
+}
+
+// ---- 实时读数：从 video 直接抓帧，POST 给本地服务 OCR ----
+(function () {
+  const btn = document.getElementById('btnLive');
+  const out = document.getElementById('ptv');
+  let timer = null, busy = false;
+  const grab = document.createElement('canvas');
+
+  async function readOnce() {
+    const v = document.getElementById('vid');
+    if (!v.videoWidth || busy) return;
+    busy = true;
+    try {
+      grab.width = v.videoWidth;
+      grab.height = v.videoHeight;
+      grab.getContext('2d').drawImage(v, 0, 0);
+      const b64 = grab.toDataURL('image/jpeg', 0.85);
+      const r = await fetch('/readpt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ img: b64 })
+      });
+      const j = await r.json();
+      const now = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      if (j.ok) {
+        const parts = [];
+        if (j.p !== undefined) parts.push(`P${j.p} T${j.t}`);
+        if (j.z !== undefined) parts.push('Z' + String(j.z).padStart(3, '0'));
+        const txt = parts.join('   ');
+        out.textContent = txt + '   ' + now;
+        out.style.color = j.z !== undefined ? '#ffcc00' : '#4fd18b';
+        window.__latestPT = txt;
+        fetch('/storept', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ p: j.p, t: j.t, z: j.z, score: j.score })
+        }).catch(() => {});
+      } else {
+        out.textContent = `无 OSD   ${now}`;
+        out.style.color = '#7d8794';
+      }
+    } catch (e) {
+      out.textContent = '读帧失败';
+      out.style.color = '#e06c6c';
+    } finally {
+      busy = false;
+    }
+  }
+
+  btn.addEventListener('click', () => {
+    if (timer) {
+      clearInterval(timer); timer = null;
+      btn.textContent = '◎ 实时读数';
+      btn.style.background = '';
+      out.textContent = '';
+    } else {
+      btn.textContent = '■ 停止读数';
+      btn.style.background = '#2f6fd0';
+      readOnce();
+      timer = setInterval(readOnce, 700);
+    }
+  });
+})();
+
+vid.addEventListener('loadedmetadata', autoResize);
+setInterval(() => { if (player && vid.videoWidth && !cv.width) autoResize(); }, 500);
+
+document.getElementById('btnStop').onclick = async () => {
+  const dev = document.getElementById('dev').value.trim();
+  const ch  = document.getElementById('ch').value.trim();
+  try {
+    if (player) { player.pause(); player.unload(); player.destroy(); player = null; }
+    const t = await getToken();
+    await fetch(`${API}/device/stopStreamUrl?deviceSerial=${dev}&channelSerial=${ch}`, { headers: { Authorization: t } });
+    statusEl.textContent = '已停流';
+  } catch (e) { statusEl.textContent = '停流失败: ' + e.message; }
+  document.getElementById('btnStart').disabled = false;
+  document.getElementById('btnStop').disabled = true;
+};
+
+window.addEventListener('beforeunload', () => { if (player) { try { player.destroy(); } catch (e) {} } });
+</script>
+</body>
+</html>

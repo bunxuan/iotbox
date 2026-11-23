@@ -1,0 +1,53 @@
+// compile_check.cpp — 证明骨架可编译可链接: 显式实例化模板 + 构造对象图
+// 构建(示例):  g++ -std=c++17 -Iinclude src/iotbox_skeleton.cpp src/compile_check.cpp -o check
+#include <memory>
+#include <utility>
+
+#include "iotbox/iotbox.h"
+
+// 显式实例化两条队列的模板实现(强制编译期检查模板体)
+template class iotbox::SpscRing<iotbox::Message, 1024>;
+template class iotbox::BlockArrayQueue<iotbox::Task>;
+
+int main() {
+    using namespace iotbox;
+
+    // 1) 热路径无锁环: SPSC
+    SpscRing<Message, 1024> hot;
+    Message m; m.type = MsgType::EVENT; m.payload.topic = "evt/detect";
+    hot.tryPush(std::move(m));
+    Message got; hot.waitPop(got, 10);
+
+    // 2) 冷路径块数组: MPMC
+    BlockArrayQueue<Task> cold(256, 8, DropPolicy::DISCARD_OLDEST, QueueMode::MPMC);
+    cold.tryPush(Task{});
+    Task t2; cold.waitPop(t2, 10);
+
+    // 3) 无锁快照
+    DeviceStatusCache cache;
+    DeviceStatus ds; ds.state = DeviceState::ONLINE; ds.version = 1;
+    cache.publish(ds);
+    const auto snap = cache.snapshot();
+    (void)snap;
+
+    // 4) 直通链路(同 Lane) 与 队列链路(跨 Lane)
+    auto direct = std::make_unique<DirectLink<Task>>([](Task&) { /* 消费者处理 */ });
+    direct->submit(Task{});
+    auto q = std::make_shared<BlockArrayQueue<Task>>();
+    auto qlink = std::make_unique<QueueLink<Task>>(q);
+    qlink->submit(Task{});
+
+    // 5) 虚拟设备工厂 + 注册表
+    DriverFactory factory;
+    DeviceConfig cfg; cfg.type = DeviceType::CAMERA; cfg.id = 7;
+    auto dev = factory.create(cfg);
+    DeviceManager dm; dm.registerDevice(std::move(dev));
+
+    // 6) 装配根跑通(证明各 cpp 桩与 vtable 都能链接)
+    IotBox box; JsonPtr conf;
+    box.boot(conf, PlatformId::RK3588);
+    box.run();
+    box.shutdown();
+
+    return 0;
+}

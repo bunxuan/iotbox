@@ -1,0 +1,106 @@
+# RK3568/3588 边缘巡检盒子 — 软件框架源码（方案 C：媒体即设备）
+
+配套《RK3568_3588边缘巡检盒子_软件架构设计_V1.0.docx》与 `docs/` 下三份设计文档的**完整 C++17 源码**。
+头文件与实现仅依赖标准库 + 线程库即可编译运行；真实硬件/网络后端（Boost.Asio / ZLMediaKit / RKNN / MPP / RGA）
+全部隔离在 `IPlatformHal`、`IDevice`、编解码器等接口之后，以软件仿真实现端到端跑通，生产落地时**只替换驱动内部实现，接口与上层不动**。
+
+## 目录结构
+
+```
+include/iotbox/          —— 各层接口 + 内联实现（模板/无锁结构/轻量类型都在头文件）
+  json.h          自包含极简 JSON（值类型 + 解析/序列化），替代外部依赖，接口稳定
+  common.h        统一类型：ID/FrameHandle{index,epoch}/枚举/Payload·Message/Command·Event·Task
+                  + Detection(跨 HAL 与业务共享) + Queue/Thread/Scale/Unit/ResourceProfile
+                  + DefaultProfileProvider（RK3568 / RK3588 分档）
+  queues.h        IQueue 抽象 + SpscRing<T,CAP>（热路径无锁环，逐槽 seq + 内存序）
+                  + BlockArrayQueue<T>（冷路径块数组，mutex+cv + DropPolicy 背压）
+  runtime.h       DeviceStatusCache（seqlock 单写多读无锁快照）
+                  + ILink：DirectLink（同 Lane 直通内联 + 兜底队列 + 看门狗）/ QueueLink（跨 Lane）/ makeLink
+                  + DirectLinkWatchdog（RAII 计时 + p99 + Schmitt 滞回降级/回切）
+                  + IWorkerUnit·WorkerUnitBase（Actor：单线程起步，resizeThreads 扩到 N）
+                  + Lane / RuntimeManager（统管线程+缓冲，监控线程按档伸缩与喂看门狗）
+  presentation.h  L1 表示层：JsonLineCodec·CodecRegistry / IEndpoint + 4 类端点 /
+                  Session·SessionManager / AuthService（设备白名单 + JWT 位） /
+                  IMessageBus·MessageBus（COW 订阅表 + 直通/队列混合派发 + 重入深度守卫） / 门面
+  business.h      L2 业务层：Preset/Route/InspectionTask + PresetManager / PolicyEngine /
+                  InspectionOrchestrator（巡检状态机） / FramePre·Postprocessor / StreamService /
+                  RknnInferenceEngine / DetectUnit（唯一多线程单元，thread_local 引擎） / DeviceControlService
+  driver.h        L3 设备驱动：IDevice / IFrameSource / FrameBlockPool（epoch 与 refs 打包进单个
+                  64 位原子控制字 [epoch:高32|refs:低32]，retain/release 用单条 CAS 线性化"查+改"防 ABA
+                  + tagged Treiber 无锁空闲链；控制块 struct alignas(64) Ctl + unique_ptr<Ctl[]> 承载） /
+                  Ipc·Nvr·Ptz·Sensor·Actuator·MqttChannel 设备（并发字段原子化） / IPlatformHal·RockchipHal（仿真 + npuCoreCount） / DeviceManager（shared_mutex 读写锁）
+  data.h          L3 数据存取：WriteTask + 四类存储接口（时序/媒体/配置/事件日志） + DataManager + StorageUnit（落盘线程）
+  iotbox.h        伞形头（包含顺序即依赖方向） + 装配根 IotBox
+
+src/              —— 各层 .cpp 实现（含真实并发/链路/管线逻辑，非空桩）
+  json.cpp runtime.cpp driver.cpp presentation.cpp business.cpp data.cpp iotbox.cpp
+  main.cpp         端到端演示 + 关键并发机制独立验证
+
+CMakeLists.txt    —— 静态库 iotbox + 可执行 iotbox_demo
+docs/             —— 架构设计文档 / 类交互设计 / 交互下钻设计
+diagrams/         —— class_diagram.mmd（Mermaid 类图）
+_legacy/          —— 早期单文件骨架存档（iotbox_skeleton.cpp / compile_check.cpp，仅备查）
+```
+
+## 构建与运行
+
+```bash
+# 本机（标准库即可，硬件后端为软件仿真）
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/iotbox_demo
+
+# 交叉编译到瑞芯微 aarch64（示例）
+cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake -DCMAKE_CXX_FLAGS="-mcpu=cortex-a76 -O2"
+cmake --build build-arm -j
+```
+
+`iotbox_demo` 三段演示：
+
+- **A · 全链路**：装配根 `IotBox.boot/run/shutdown`，打印设备数、泵帧数、检测命中、告警数、事件落盘数，并生成 `iotbox_data_event.log` 供质量倒查；运行期演示把检测单元线程从 N 动态扩到 N+1。
+- **B · 帧池并发**：独立验证 `FrameBlockPool` 的 `acquire/retain/release` 引用计数归零回池，以及 `epoch` 复用后**陈旧句柄 release 被安全忽略（防 ABA）**。
+- **C · 直通看门狗**：`DirectLinkWatchdog` 慢调用触发降级（改走队列）→ 恢复后回切直通；此处不启动监控线程，由主线程手动 `tick()` 保证确定性。
+
+## 设计要点速记
+
+- 纵向操作系统式分层（L1 信令 / L2 业务 / L3 设备+数据），横向协议栈归一为 `Message`。
+- 方案 C：信令在 L1，媒体协议（RTSP/GB28181/ONVIF）作为**虚拟设备驱动**下沉 L3，取帧统一走 `IDevice → grab() → FrameHandle`。
+- 并发底座：冷热分层队列（同 `IQueue`）；业务单元默认**单线程 Actor**（唯 `DetectUnit` 多线程）；同 Lane 走 `DirectLink` 直通内联调用、跨 Lane 走 `QueueLink` 块数组；`RuntimeManager` 统管线程+缓冲按 RK3568/3588 分档伸缩；`DeviceStatusCache` 用 seqlock 无锁快照（只存状态不存消息）。
+- 帧生命周期引用计数纪律：相机 `grab` 建帧 refs=1 → 流媒体 `retain` 入队后本地 `release`（净 refs=1）→ 检测消费后 `release`（归零回池）；`epoch` 保证被复用槽位的旧句柄操作全部作废。
+- `DirectLinkWatchdog`：p99 超阈值经 Schmitt 滞回降级到队列，回落后再回切，避免抖动。
+- 团队落地路径：先手写 SPSC 无锁环（内存序最小必修）→ 再块数组 → 后读 moodycamel/folly/boost/rte_ring；5 条硬规约进 code review。
+
+## RK3588/aarch64 并发加固（V1.1 修订）
+
+初版按 x86/强序心智写的并发，搬到 RK3588（Cortex-A76+A55，弱内存序）会暴露一批只有 ARM 才翻车的时序竞态。本次**按 aarch64 框架逐条加固**，接口与上层业务不动，只改并发实现与其注释。详见 `docs/交互下钻设计.md` 第五节。
+
+| 编号 | 修的是什么（弱序隐患 → 修订） |
+|---|---|
+| BLK-1 | 总线重入深度从共享计数改 `thread_local`（无关线程顶高会随机丢消息） |
+| BLK-2 | 帧池 `epoch`+`refs` 打包进单个 64 位原子、`retain/release` 走单条 CAS（消除"查代后改引用"窗口给新帧漏加） |
+| BLK-3 | 关停逆依赖：先 join 帧消费者线程，最后才拆相机/帧池（防对已析构池野指针 release） |
+| S-1 | `SpscRing` 水位无符号相减加下溢保护、逐槽 seq 补 acquire/release 配对 |
+| S-2 | `BlockArrayQueue` 增逐元素丢弃钩子并接线到检测队列（背压丢帧时归还帧槽，防池漏尽死锁） |
+| S-3 | 检测引擎随活跃线程 lazily 伸缩（`thread_local` 专属 RKNN context + 原子游标按 NPU 核数轮询绑核，杜绝多线程共用 context） |
+| S-4/S-5 | 设备成员（seq/online/姿态/计数/发布字节）原子化、`SensorDevice` 采样加锁、`DeviceManager` 改 `shared_mutex` 读写锁 |
+| G-1 | 告警上报从"编排线程同步直通"改为投递表示层 `egress` 邮箱 + 独立上报线程（网络 I/O 不再阻塞巡检状态机） |
+| G-2 | seqlock 补 release/acquire 栅栏 + 有界重试防活锁 |
+| G-3 | SPSC `createQueue` 按 profile `blockSize` 定档选容量 |
+| G-4 | `waitPop` 有界自旋后退避 `sleep`（防 `SCHED_FIFO` 饿死低功耗核/过热） |
+| G-6 | 看门狗样本环改逐槽 `atomic<uint64_t>[]`（防读写撕裂致 p99 判错） |
+
+> **仍须上板验证**：本机无 aarch64 编译器，上述修订经 Python 静态校验保证结构自洽，但弱序边角、真机 ThreadSanitizer 与老化只能交叉编译到 RK3588 后确认。另外 `FrameBlockPool` 的扁平 `vector` 槽是 dmabuf/DRM 缓冲的**软件等价物**——生产硬解是 **NV12 多平面 + stride 对齐的 dmabuf fd**，`map()`/`rga`/`mpp`/`npuRun` 需改为吃 fd/plane/stride（接口形状不变，只换驱动内部实现）。
+
+## 真实实现 vs 软件仿真对照
+
+| 位置 | 现状（仿真） | 生产替换点 |
+|---|---|---|
+| `RockchipHal::rgaTransform/mppDecode/npuRun` | 合成像素 / 每 3 帧报一个 "person" | 接 librga / MPP / RKNN API（注意：npuRun 不回收帧，由调用方 `release`） |
+| `IpcCameraDevice::grab` | 写入合成帧 | RTSP 拉流 + 硬解写入 `FrameBlockPool` |
+| `NvrDevice / PtzDevice / MqttChannelDevice` | 代表通道 / 指令回显 | GB28181 / ONVIF / MQTT SDK |
+| `JsonLineCodec / IEndpoint` | 进程内注入入站消息 | Boost.Asio 承载 WebSocket/HTTP/MQTT |
+| 四类 Store / `StorageUnit` | 追加文本文件 | SQLite/时序库/对象存储 |
+| `AuthService` | 设备 Token + 白名单 | 完整 JWT RBAC（对接云端） |
+
+> 注：本机无 C++ 编译器与 LibreOffice，源码经 Python 静态校验（括号/包含守卫配平、跨头类型引用闭包、
+> declared-vs-defined 抽查）保证结构自洽；端到端语义请在装有 GCC/Clang 的环境按上述命令编译确认。
