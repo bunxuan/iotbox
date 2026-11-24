@@ -1,6 +1,6 @@
 // business.h — L2 业务层。上层=编排者(只发号施令); 下层=三大能力服务(流媒体/AI检测/设备控制)。
 //
-// 每个服务封成一个 IWorkerUnit：单线程起步, resizeThreads 预留线程池;
+// 每个服务封成一个 IWorkerUnit：线程数在装配期由画像定死;
 //   唯有 DetectUnit(AI 目标检测)天生多线程(多 NPU 核/多模型), 但用同一 IWorkerUnit 抽象。
 // 策略与机制分离：InspectionOrchestrator 只决定"做什么"(走到哪、看哪、何时判定),
 //   StreamService/DetectUnit/DeviceControlService 与各 IDevice 只负责"怎么做"。
@@ -242,7 +242,7 @@ class DetectUnit final : public WorkerUnitBase, public IObjectDetector {
 public:
     UnitId id() const override { return id_; }
     void   init(RuntimeManager&) override;              // 探测 NPU 核数; 引擎改按需创建
-    int    start() override;                            // resizeThreads(profile.thread.initThreads)
+    int    start() override;                            // 起 profile.thread.initThreads 条常驻线程
     void   detect(const FrameHandle&, std::vector<Detection>&) override;  // 同步单次检测(旁路, 加锁串行)
     void   handleNow(Task&) override;                   // 每线程 lazily 绑一个专属 RKNN 上下文并行消费一帧
 

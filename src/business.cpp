@@ -323,9 +323,9 @@ bool RknnInferenceEngine::infer(IPlatformHal* hal, const FrameHandle& in,
 }
 void DetectUnit::init(RuntimeManager& rt) {
     WorkerUnitBase::init(rt);                   // 建输入队列(供多 worker 共同 waitPop)
-    // S-3(RK3588 适配): 不再在此预建固定数量引擎。
-    //   旧写法按 profile_.thread.initThreads new N 个 engine, 但 init 早于 start()/resizeThreads,
-    //   运行期真实线程数可能 > N, 于是多个线程摸到同一 RKNN context -> NPU 上串扰/崩溃。
+    // S-3(RK3588 适配): 不在此预建固定数量引擎。
+    //   旧写法按 profile_.thread.initThreads new N 个 engine, 但 init 早于 start(),
+    //   运行期真实线程数与预建数一旦不一致, 多个线程就会摸到同一 RKNN context -> NPU 上串扰/崩溃。
     //   改由 handleNow 里每个工作线程 lazily 建自己的专属上下文(见下), 引擎数天然 == 活跃线程数。
 }
 void DetectUnit::attach(FrameBlockPool* pool, IPlatformHal* hal, InspectionOrchestrator* orch, DeviceId dev) {
@@ -346,7 +346,7 @@ void DetectUnit::attach(FrameBlockPool* pool, IPlatformHal* hal, InspectionOrche
 }
 int DetectUnit::start() {
     // 唯一天生多线程单元: 按画像 initThreads 起 N 个消费者并行从同一队列取帧
-    return resizeThreads(static_cast<int>(profile_.thread.initThreads ? profile_.thread.initThreads : 1u));
+    return WorkerUnitBase::start();
 }
 void DetectUnit::handleNow(Task& t) {
     if (t.payload.topic != "detect/frame" || !pool_) return;

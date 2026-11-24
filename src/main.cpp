@@ -4,7 +4,6 @@
 //   A. 全链路: 外部指令 -> L1 解析归一 -> L2 编排 -> 取帧/预处理 -> 多线程AI检测
 //             -> 命中策略 -> 告警经总线上报 + 事件落盘。
 //   B. 帧池引用计数 + epoch(《交互下钻设计》§1): 多拥有者 retain/release, 归零才回池, 陈旧句柄被拒。
-//   C. DirectLink 看门狗降级(《交互下钻设计》§2): 慢调用触发降级走队列, 恢复后回切直通。
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -62,8 +61,8 @@ int main() {
     std::printf("事件落盘      : %zu  (存储单元)\n", box.flushed());
     std::printf("iotbox_data_event.log 已生成, 可用文本查看倒查记录。\n");
 
-    // 运行期演示: 把检测单元从 N 动态扩到 N+1 线程(接口预留, 展示"单线程->线程池"伸缩)
-    hr("运行期动态伸缩检测线程");
+    // 演示: 线程数固定后，追加一次巡检只是多投一条命令，不涉及任何线程增减
+    hr("追加一次巡检（线程数固定，不伸缩）");
     box.submitInspection(task);
     std::this_thread::sleep_for(300ms);
     std::printf("追加一次巡检后 检测累计: %zu, 告警累计: %zu\n", box.detections(), box.alarms());
@@ -134,51 +133,6 @@ int main() {
         std::printf("epoch 复用: cur.epoch=%u -> re.epoch=%u (陈旧句柄 release 已被安全忽略)\n",
                     stale.epoch, re.epoch);
         pool.release(re);
-    }
-
-    // ==================================================================
-    hr("C. DirectLink 看门狗降级 -> 队列, 再回切 (交互下钻 §2)");
-    // ==================================================================
-    {
-        RuntimeManager rt;
-        // 注意: 此处不 init(不启监控线程), 改由主线程手动 wd.tick() 驱动, 保证演示确定性。
-        //       RuntimeManager 仅作看门狗登记表 + 时钟源(nowMs)。
-
-        auto hotQ = std::make_shared<BlockArrayQueue<int>>(16, 0, DropPolicy::DISCARD_OLDEST, QueueMode::MPMC);
-
-        std::atomic<bool> slowMode{ true };      // 切换 handler 快慢, 观察降级/回切
-        DirectLink<int> link(
-            [&](int& v) {                        // 直通 handler: 模拟"有时很慢"的消费
-                if (slowMode.load()) std::this_thread::sleep_for(8ms);   // 慢: 超预算
-                else                 std::this_thread::sleep_for(0ms);   // 快: 远低于预算
-                (void)v;
-            },
-            hotQ, &rt);                           // 带 fallback 队列 + 登记到 runtime 监控
-
-        DirectLinkWatchdog::Config cfg;
-        cfg.thetaHi = 5; cfg.thetaLo = 1; cfg.K = 3; cfg.dwellMs = 60; cfg.hardMs = 100;
-        link.configureWatchdog(cfg);
-        auto& wd = link.watchdog();
-
-        // 阶段1: 持续慢调用 + 周期 tick -> p99 超阈连续 K 次 -> 降级
-        for (int i = 0; i < 12 && !wd.degraded(); ++i) {
-            link.submit(i);
-            wd.tick(rt.nowMs());
-        }
-        std::printf("慢调用后 degraded=%d (期望 1: 已降级走队列)\n", wd.degraded());
-        // 降级后新 submit 进队列而非直调
-        link.submit(999);
-        int drained = -1; hotQ->waitPop(drained, 50);
-        std::printf("降级后 submit 落入队列, 取出=%d (直通已被绕过)\n", drained);
-
-        // 阶段2: 恢复快 + 等过 dwell + tick -> 回切直通
-        slowMode.store(false);
-        for (int i = 0; i < 5; ++i) link.submit(i);      // 攒快样本把 p99 拉低
-        std::this_thread::sleep_for(80ms);               // 越过 dwell 观察期
-        wd.tick(rt.nowMs());
-        std::printf("恢复后 degraded=%d (期望 0: 已回切直通)\n", wd.degraded());
-
-        rt.stopMonitor();
     }
 
     hr("演示结束");

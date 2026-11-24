@@ -107,7 +107,7 @@ private:
 };
 
 // ————————————————————————————————————————————————
-//  落盘单元: WorkerUnitBase 特化。1 线程起步, 盘慢可 resizeThreads 扩到 N。
+//  落盘单元: WorkerUnitBase 特化。线程数在装配期定死, 盘慢时靠队列策略丢新保护已有。
 //  handleNow 把消息转成 WriteTask 交 DataManager 落盘; batchFlush 供攒批/定时刷。
 // ————————————————————————————————————————————————
 class StorageUnit final : public WorkerUnitBase {

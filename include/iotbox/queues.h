@@ -3,7 +3,7 @@
 // 冷热分层选型原则(见架构文档"队列不搬大对象 + 冷热分层")：
 //   * 热/定频/定长(帧句柄、检测任务、检测结果) -> SpscRing：真无锁、cache 友好、零分配；
 //   * 冷/可突发/量小(信令事件、指令、落盘写)   -> BlockArrayQueue：动态伸缩、削峰、背压。
-// 二者实现同一个 IQueue<T>，由 ILink/RuntimeManager 按 UnitProfile 选择。
+// 二者实现同一个 IQueue<T>，由 RuntimeManager 在装配期按 UnitProfile 选择。
 // 结论：换实现 = 换一份数据(profile)，上层业务代码零改动。
 //
 // 5 条团队硬规约在此文件的体现：
@@ -48,7 +48,7 @@ public:
     virtual void        setDiscardHook(std::function<void(T&)>) {}
 };
 
-// 队列句柄：统一以接口指针(shared_ptr)持有，便于在 DirectLink/QueueLink 间共享与热替换。
+// 队列句柄：统一以接口指针(shared_ptr)持有，生产/消费两侧共享同一个队列对象。
 template <class T>
 using QueueHandle = std::shared_ptr<IQueue<T>>;
 

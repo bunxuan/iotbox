@@ -133,7 +133,7 @@ int DataManager::write(const WriteTask& t) {
 void DataManager::flush() { /* 生产: 提交各 store 的批量缓冲; demo 每条即落盘, 无需额外刷 */ }
 
 // ==================================================================
-//  StorageUnit —— 消费落盘队列(actor), 可 resizeThreads 扩到 N 以扛盘慢
+//  StorageUnit —— 消费落盘队列(actor), 盘慢时由队列策略(DISCARD_NEWEST)保护已有数据
 // ==================================================================
 void StorageUnit::init(RuntimeManager& rt) {
     WorkerUnitBase::init(rt);          // 输入队列: 块数组, 天然削峰 + 背压

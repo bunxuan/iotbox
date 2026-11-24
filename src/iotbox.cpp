@@ -117,14 +117,14 @@ void IotBox::submitPresetAlign(const PresetAlignTask& t) {
 }
 
 // ============================================================
-//  shutdown: 逆序关停, 先停生产再停消费, 最后收设备/监控线程
+//  shutdown: 逆序关停, 先停生产再停消费, 最后收设备
 // ============================================================
 void IotBox::shutdown() {
     // BLK-3(RK3588 适配): 关停严格逆依赖方向。相机(L3 虚拟设备)拥有 FrameBlockPool, 其析构会销毁帧池;
     //   必须先 join 掉所有会摸设备/帧池的 L2 线程(帧生产者 stream_ 与消费者 detect_/control_),
     //   再拆设备。旧实现先 devices_.stopAll() 关掉了相机与帧池, 而 detect_/stream_ 线程仍在
     //   retain/release 帧句柄 -> 对已析构池的野指针访问(UB), 在 ARM 弱序下更易崩。
-    //   正确顺序: L1 入口 -> 帧生产者 -> 帧消费者 -> 编排 -> 存储 -> 设备(含帧池) -> 监控线程。
+    //   正确顺序: L1 入口 -> 帧生产者 -> 帧消费者 -> 编排 -> 存储 -> 设备(含帧池)。
     presentation_.stop();     // 1) 断外部入口(含停 T-Egress 上报线程并排干残留)
     stream_.stop();           // 2) 停帧生产者: 不再 grab/retain 新帧
     detect_.stop();           // 3) 停帧消费者: 对帧池的 release 全部 join
@@ -134,7 +134,6 @@ void IotBox::shutdown() {
     storageMedia_.stop();
     storageLog_.stop();
     devices_.stopAll();       // 7) 最后拆设备(此刻无人再引用设备/帧池 -> 安全 close + 析构帧池)
-    runtime_.stopMonitor();   // 8) 停运行时监控线程
 }
 
 } // namespace iotbox

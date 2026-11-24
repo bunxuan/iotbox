@@ -52,11 +52,8 @@ enum class ProtocolId  { MQTT, HTTP, WEBSOCKET, PRIVATE_TCP,        // L1 信令
                          RTSP, GB28181, ONVIF };                    // L3 媒体/现场协议
 enum class DeviceType  { CAMERA, NVR, PTZ, SENSOR, ACTUATOR, CHANNEL };
 enum class DeviceState { ONLINE, OFFLINE, FAULT, UNKNOWN };
-enum class LinkKind    { DIRECT, QUEUE };                           // 链路两模
-enum class LinkMode    { AUTO, PREFER_DIRECT, FORCE_QUEUE };        // 选路倾向
 enum class QueueMode   { SPSC, MPMC };                              // 队列并发形态
 enum class DropPolicy  { DISCARD_OLDEST, DISCARD_NEWEST, BLOCK };   // 背压策略显式(硬规约#5)
-enum class ScaleMode   { NONE, WATERMARK, LOAD };                   // 线程自动伸缩依据
 enum class Permission  { NONE, READ, CONTROL, OPERATOR, ADMIN };    // RBAC 五级角色
 enum class PlatformId  { RK3568, RK3576, RK3588, GENERIC };         // 芯片档位
 
@@ -104,30 +101,18 @@ struct Detection {
 };
 
 // ————————————————————————————————————————————————
-//  统一资源结构：一个单元的"队列 + 线程 + 选路"三要素画像。
+//  统一资源结构：一个单元的"队列 + 线程"两要素画像。
 //  硬规约#2/#3/#4：块大小取 2 的幂、生产者/消费者各占 cache 线、
-//                 用水位替代无限增长、背压策略显式枚举 —— 全部落在这里的数值上。
+//                 封顶块数替代无限增长、背压策略显式枚举 —— 全部落在这里的数值上。
 // ————————————————————————————————————————————————
 struct QueueProfile {
     std::uint32_t blockSize = 1024;          // 块数组每块容量，建议 2 的幂(硬规约#2)
     std::uint32_t maxBlocks = 0;             // 块数封顶，0=不封顶(不推荐)；分档给出防 OOM
-    std::uint32_t lowWater  = 0;             // 低水位：回收空块 / 可减线程的触发线
-    std::uint32_t highWater = 0;             // 高水位：背压 / 丢帧 / 增线程的触发线
     DropPolicy    drop      = DropPolicy::BLOCK;  // 队满策略：丢旧/丢新/阻塞(硬规约#5)
 };
 
 struct ThreadProfile {
-    std::uint32_t initThreads = 1;           // 起步线程数：单线程单元=1，Detect=N
-    std::uint32_t maxThreads  = 1;           // 线程池扩展上限(预留 resizeThreads 用)
-    ScaleMode     autoScale   = ScaleMode::NONE;  // 是否随负载自动增减线程
-};
-
-// 按输入队列水位自动伸缩线程的策略(RuntimeManager 周期评估)
-struct ScalePolicy {
-    std::uint32_t highWaterToGrow  = 0;      // 水位高于此 -> acquireThreads(+step)
-    std::uint32_t lowWaterToShrink = 0;      // 水位低于此 -> releaseThreads(-step)
-    std::uint32_t step             = 1;      // 每次增减的线程数
-    std::uint32_t maxThreads       = 1;      // 该单元允许的最大线程数(总闸)
+    std::uint32_t initThreads = 1;           // 装配期定死的线程数：单线程单元=1，Detect=N
 };
 
 // 单个单元的完整画像
@@ -135,7 +120,6 @@ struct UnitProfile {
     UnitKind      kind        = UnitKind::PRESENTATION;
     QueueProfile  queue;                      // 缓冲侧
     ThreadProfile thread;                     // 线程侧
-    LinkMode      defaultLink = LinkMode::AUTO;  // 到下游的默认选路倾向
 };
 
 // 整套画像：每个单元一份、结构完全一致；芯片差异只体现在数值(块大小/封顶/线程数)。
@@ -168,10 +152,7 @@ public:
         // 统一的调参 lambda：把"结构一致、数值分档"这件事收敛到一处，避免散点魔数
         auto tune = [&](UnitProfile& u, DropPolicy d, std::uint32_t initT) {
             u.queue.blockSize = blk; u.queue.maxBlocks = cap;
-            u.queue.highWater = cap * blk * 3 / 4;   // 75% 处触发高水位
-            u.queue.lowWater  = cap * blk / 8;       // 12.5% 处触发低水位
             u.queue.drop = d; u.thread.initThreads = initT;
-            u.thread.maxThreads = small ? initT + 1 : initT * 2;
         };
         tune(s.presentation, DropPolicy::DISCARD_OLDEST, 1);
         tune(s.orchestrator, DropPolicy::BLOCK,          1);   // 指令不丢 -> 阻塞

@@ -10,15 +10,13 @@
 include/iotbox/          —— 各层接口 + 内联实现（模板/无锁结构/轻量类型都在头文件）
   json.h          自包含极简 JSON（值类型 + 解析/序列化），替代外部依赖，接口稳定
   common.h        统一类型：ID/FrameHandle{index,epoch}/枚举/Payload·Message/Command·Event·Task
-                  + Detection(跨 HAL 与业务共享) + Queue/Thread/Scale/Unit/ResourceProfile
+                  + Detection(跨 HAL 与业务共享) + Queue/Thread/Unit/ResourceProfile
                   + DefaultProfileProvider（RK3568 / RK3588 分档）
   queues.h        IQueue 抽象 + SpscRing<T,CAP>（热路径无锁环，逐槽 seq + 内存序）
                   + BlockArrayQueue<T>（冷路径块数组，mutex+cv + DropPolicy 背压）
   runtime.h       DeviceStatusCache（seqlock 单写多读无锁快照）
-                  + ILink：DirectLink（同 Lane 直通内联 + 兜底队列 + 看门狗）/ QueueLink（跨 Lane）/ makeLink
-                  + DirectLinkWatchdog（RAII 计时 + p99 + Schmitt 滞回降级/回切）
-                  + IWorkerUnit·WorkerUnitBase（Actor：单线程起步，resizeThreads 扩到 N）
-                  + Lane / RuntimeManager（统管线程+缓冲，监控线程按档伸缩与喂看门狗）
+                  + IWorkerUnit·WorkerUnitBase（Actor：输入队列 + 装配期定死的 N 条常驻线程）
+                  + RuntimeManager（资源工厂：只建队列，不起线程、不做运行期决策）
   presentation.h  L1 表示层：JsonLineCodec·CodecRegistry / IEndpoint + 4 类端点 /
                   Session·SessionManager / AuthService（设备白名单 + JWT 位） /
                   IMessageBus·MessageBus（COW 订阅表 + 直通/队列混合派发 + 重入深度守卫） / 门面
@@ -33,7 +31,7 @@ include/iotbox/          —— 各层接口 + 内联实现（模板/无锁结�
   iotbox.h        伞形头（包含顺序即依赖方向） + 装配根 IotBox
 
 src/              —— 各层 .cpp 实现（含真实并发/链路/管线逻辑，非空桩）
-  json.cpp runtime.cpp driver.cpp presentation.cpp business.cpp data.cpp iotbox.cpp
+  json.cpp runtime.cpp driver.cpp presentation.cpp business.cpp preset_align.cpp data.cpp iotbox.cpp
   main.cpp         端到端演示 + 关键并发机制独立验证
 
 CMakeLists.txt    —— 静态库 iotbox + 可执行 iotbox_demo
@@ -55,20 +53,19 @@ cmake -B build-arm -DCMAKE_TOOLCHAIN_FILE=toolchain-aarch64.cmake -DCMAKE_CXX_FL
 cmake --build build-arm -j
 ```
 
-`iotbox_demo` 四段演示：
+`iotbox_demo` 三段演示：
 
-- **A · 全链路**：装配根 `IotBox.boot/run/shutdown`，打印设备数、泵帧数、检测命中、告警数、事件落盘数，并生成 `iotbox_data_event.log` 供质量倒查；运行期演示把检测单元线程从 N 动态扩到 N+1。
+- **A · 全链路**：装配根 `IotBox.boot/run/shutdown`，打印设备数、泵帧数、检测命中、告警数、事件落盘数，并生成 `iotbox_data_event.log` 供质量倒查。
 - **A2 · 预置位自动对齐**：mock 云台 + mock 场景相机跑视觉闭环，7 步把目标对准并拉近到 1.2 倍，产出 DRAFT 候选预置位（不覆盖正式表）。
 - **B · 帧池并发**：独立验证 `FrameBlockPool` 的 `acquire/retain/release` 引用计数归零回池，以及 `epoch` 复用后**陈旧句柄 release 被安全忽略（防 ABA）**。
-- **C · 直通看门狗**：`DirectLinkWatchdog` 慢调用触发降级（改走队列）→ 恢复后回切直通；此处不启动监控线程，由主线程手动 `tick()` 保证确定性。
 
 ## 设计要点速记
 
 - 纵向操作系统式分层（L1 信令 / L2 业务 / L3 设备+数据），横向协议栈归一为 `Message`。
 - 方案 C：信令在 L1，媒体协议（RTSP/GB28181/ONVIF）作为**虚拟设备驱动**下沉 L3，取帧统一走 `IDevice → grab() → FrameHandle`。
-- 并发底座：冷热分层队列（同 `IQueue`）；业务单元默认**单线程 Actor**（唯 `DetectUnit` 多线程）；同 Lane 走 `DirectLink` 直通内联调用、跨 Lane 走 `QueueLink` 块数组；`RuntimeManager` 统管线程+缓冲按 RK3568/3588 分档伸缩；`DeviceStatusCache` 用 seqlock 无锁快照（只存状态不存消息）。
+- 并发底座：冷热分层队列（同 `IQueue`）；业务单元是**常驻线程上的顺序处理者**，线程数在装配期由画像定死（唯 `DetectUnit` 多线程，N = NPU 核数）；单元之间只有一条路径——有界队列，过载靠 `DropPolicy` 丢帧而不是加线程；`DeviceStatusCache` 用 seqlock 无锁快照（只存状态不存消息）。
 - 帧生命周期引用计数纪律：相机 `grab` 建帧 refs=1 → 流媒体 `retain` 入队后本地 `release`（净 refs=1）→ 检测消费后 `release`（归零回池）；`epoch` 保证被复用槽位的旧句柄操作全部作废。
-- `DirectLinkWatchdog`：p99 超阈值经 Schmitt 滞回降级到队列，回落后再回切，避免抖动。
+- 为什么不做运行期伸缩/直通链路：帧的截止期是毫秒级，改线程数的生效时间也是毫秒级且会改拓扑；`DetectUnit` 的并行上限就是 NPU 核数（3），第 4 条线程只增加排队。需要"零入队"时，正确做法是把两个单元合并成一个，而不是引入同线程直调。
 - 团队落地路径：先手写 SPSC 无锁环（内存序最小必修）→ 再块数组 → 后读 moodycamel/folly/boost/rte_ring；5 条硬规约进 code review。
 
 ## 预置位自动对齐（视觉闭环，mock 可跑）
@@ -147,7 +144,8 @@ IotBox::submitPresetAlign(task)
 | G-2 | seqlock 补 release/acquire 栅栏 + 有界重试防活锁 |
 | G-3 | SPSC `createQueue` 按 profile `blockSize` 定档选容量 |
 | G-4 | `waitPop` 有界自旋后退避 `sleep`（防 `SCHED_FIFO` 饿死低功耗核/过热） |
-| G-6 | 看门狗样本环改逐槽 `atomic<uint64_t>[]`（防读写撕裂致 p99 判错） |
+| R-1 | 删除 `Lane` / `DirectLink`+看门狗 / `makeLink` / `resizeThreads` / 监控线程：三者互锁且运行期零调用，线程数与队列改由装配期定死，过载只走 `DropPolicy`（`runtime.h` 412→164 行；线程数 13→15 = 去掉 1 条监控线程 + 3 条检测线程真正开始运行） |
+| R-2 | 修复 `DetectUnit` 线程从未真正启动：旧 `start()` 走 `resizeThreads` 而未置 `running_`，线程起来即退出，检测命中恒为 0（现为 7 帧中 2 帧命中） |
 
 > **仍须上板验证**：本机无 aarch64 编译器，上述修订经 Python 静态校验保证结构自洽，但弱序边角、真机 ThreadSanitizer 与老化只能交叉编译到 RK3588 后确认。另外 `FrameBlockPool` 的扁平 `vector` 槽是 dmabuf/DRM 缓冲的**软件等价物**——生产硬解是 **NV12 多平面 + stride 对齐的 dmabuf fd**，`map()`/`rga`/`mpp`/`npuRun` 需改为吃 fd/plane/stride（接口形状不变，只换驱动内部实现）。
 
