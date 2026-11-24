@@ -15,7 +15,11 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+if(MSVC)
+    add_compile_options(/W4 /wd4100 /utf-8)
+else()
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
 
 # 线程库(POSIX 下为 pthread)
 find_package(Threads REQUIRED)
