@@ -5,7 +5,7 @@
 //   大帧本体永远留在本层 FrameBlockPool 的 DMA 槽位里，跨层只传句柄。
 //
 // FrameBlockPool 是并发正确性的重灾区，按《交互下钻设计.md》§1 实现：
-//   A1 集中式原子引用计数 + epoch； B1 tagged Treiber 无锁空闲链(全局 tag 防 ABA)；
+//   A1 集中式原子引用计数 + epoch； B1 空闲位图 + 单字 CAS 分配(位只能晚清)；
 //   C3 混合回收(多拥有者 retain/release, 要落盘的帧拷一次即放)。
 //   多个 DetectUnit 线程 + StreamService 后处理并发持有同一帧，靠 refs 归零才真正回池。
 #ifndef IOTBOX_DRIVER_H
@@ -18,6 +18,10 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+
+#if defined(_MSC_VER)
+#  include <intrin.h>   // _BitScanForward64
+#endif
 #include <vector>
 
 #include "iotbox/common.h"
@@ -81,33 +85,51 @@ public:
 //     retain 读 epoch 通过、还没 fetch_add refs 的间隙里, 槽可能已被回收并被新帧复用
 //     (epoch 变), 于是给"新帧"凭空 +1 —— 新帧最后一次 release 停在 1, 槽永久漏出池。
 //     弱序的 x86-TSO 常把这种窗口抹平, 到 3588 上就随机爆池。故合并为单字 CAS。
+//
+//  分配器：一个 64 位空闲位图 used_(bit=1 表示已占用)，acquire 用一条 CAS 占位，
+//     release 在 refs 归零后用 fetch_and 清位。位图只回答"能不能分配"，不参与生命周期。
+//     ★ 唯一不变量：位只能"晚清"，不能"早清"——
+//         refs=0 而位仍为 1：只是保守，槽暂时不可分配，安全；
+//         refs>0 而位已为 0：别人会拿到一个仍被读的槽，epoch 一改就是野指针。
+//     所以清位必须晚于 "CAS refs 1->0"，并与 acquire 的占位用 acquire/release 配对。
+//  容量上限 64 槽（单个 64 位字）；再大就要位图数组 + 扫描，复杂度接近链表，
+//     而本池是固定小容量（默认 24），故不做。
 //  跨线程并发安全, 队列只传 FrameHandle{index,epoch}(16 字节以内的小值)。
 // ============================================================
 class FrameBlockPool final {
 public:
-    // slots: 槽位数(池容量封顶); frameBytes: 每槽 DMA 缓冲大小(合成实现里就是 vector 长度)。
+    // slots: 槽位数(池容量封顶, 硬上限 64 因空闲位图是单个 64 位字, 超出截断);
+    // frameBytes: 每槽 DMA 缓冲大小(合成实现里就是 vector 长度)。
     explicit FrameBlockPool(std::uint32_t slots = 24, std::size_t frameBytes = 64 * 1024)
-        : cap_(slots ? slots : 1u), frameBytes_(frameBytes),
-          ctl_(std::make_unique<Ctl[]>(cap_)) {          // 每槽控制块(打包 ctl + Treiber next), 值初始化为 0
+        : cap_(slots ? (slots > 64u ? 64u : slots) : 1u), frameBytes_(frameBytes),
+          ctl_(std::make_unique<Ctl[]>(cap_)) {          // 每槽控制块(打包 ctl)，值初始化为 0
+        mask_ = (cap_ >= 64) ? ~0ull : ((1ull << cap_) - 1ull);   // 低 cap_ 位为 1
         buf_.resize(cap_);
         for (auto& b : buf_) b.assign(frameBytes_, 0);   // 预分配, 运行期不再 malloc(零分配热路径)
-        for (std::uint32_t i = 0; i < cap_; ++i) {
+        for (std::uint32_t i = 0; i < cap_; ++i)
             buf_[i][0] = 0xFE;                           // 让每帧有可辨认起点(合成)
-            pushFree(i);                                 // 初始全部入空闲链
-        }
     }
 
-    // 取一个空闲槽: 从 tagged Treiber 栈 pop。弹出后本线程独占该 index, 故直接把 ctl
-    // 无条件重置为 [epoch+1 | refs=1]: epoch+1 使此前所有旧句柄立刻失效, refs=1 表示生产者拥有。
-    // 池空(无空闲槽)返回 false -> 交上层按 DropPolicy 丢旧帧/阻塞(背压, 硬规约#5)。
+    // 取一个空闲槽：位图 CAS 占位 -> 本线程独占该 index -> 重置 ctl 为 [epoch+1 | refs=1]。
+    //   epoch+1 使此前所有旧句柄立刻失效，refs=1 表示生产者拥有。
+    //   池空(无空闲槽)返回 false -> 交上层按 DropPolicy 丢旧帧/阻塞(背压, 硬规约#5)。
     bool acquire(FrameHandle& out) {
-        std::uint32_t idx = 0;
-        if (!popFree(idx)) return false;                    // 无空闲槽
-        const std::uint64_t cur = ctl_[idx].ctl.load(std::memory_order_relaxed);
-        const std::uint32_t e   = EPOCH(cur) + 1u;           // 递增代: 旧句柄(epoch=e-1)全部作废
-        ctl_[idx].ctl.store(makeCtl(e, 1u), std::memory_order_release);   // 独占写: 连漏加的幽灵引用一并抹平
-        out = FrameHandle{ idx, e };
-        return true;
+        std::uint64_t old = used_.load(std::memory_order_acquire);
+        for (;;) {
+            const std::uint64_t freeBits = (~old) & mask_;
+            if (!freeBits) return false;                     // 无空闲槽
+            const std::uint32_t idx = ctz64(freeBits);
+            // acq_rel: 与上一轮 release 的清位(release)同步, 保证看到该槽上一轮的全部写入
+            if (!used_.compare_exchange_weak(old, old | (1ull << idx),
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
+                continue;                                    // old 已被刷新, 重新找空位
+            const std::uint64_t cur = ctl_[idx].ctl.load(std::memory_order_relaxed);
+            const std::uint32_t e   = EPOCH(cur) + 1u;        // 递增代: 旧句柄(epoch=e-1)全部作废
+            ctl_[idx].ctl.store(makeCtl(e, 1u), std::memory_order_release);   // 独占写: 连漏加的幽灵引用一并抹平
+            out = FrameHandle{ idx, e };
+            return true;
+        }
     }
 
     // 增加一个拥有者(入队交给检测 / 交给后处理再读一次)。★线性化: CAS 仅在 epoch 仍匹配时把 refs+1;
@@ -124,8 +146,9 @@ public:
         }
     }
 
-    // 归还一个拥有者。★线性化: CAS 仅在 epoch 匹配时把 refs-1; 减到 0(最后一个拥有者, 带 acq_rel
-    // 与后续 pushFree 建立 happens-before)才真正压回空闲链。CAS 失败则重读重试。
+    // 归还一个拥有者。★线性化: CAS 仅在 epoch 匹配时把 refs-1;
+    //   减到 0(最后一个拥有者, 用 acq_rel)才清位图, 清位用 release 发布"该槽可分配"。
+    //   顺序不能反: 先清位再归零 -> 别人可能拿到仍被引用的槽(见类头"位只能晚清")。
     void release(const FrameHandle& h) {
         if (h.index >= cap_) return;
         std::uint64_t cur = ctl_[h.index].ctl.load(std::memory_order_acquire);
@@ -138,7 +161,7 @@ public:
                     cur, makeCtl(h.epoch, r - 1u),
                     last ? std::memory_order_acq_rel : std::memory_order_relaxed,
                     std::memory_order_relaxed)) {
-                if (last) pushFree(h.index);               // 真正回池
+                if (last) used_.fetch_and(~(1ull << h.index), std::memory_order_release);  // 真正回池
                 return;
             }
         }
@@ -157,6 +180,11 @@ public:
     }
     std::size_t frameBytes() const { return frameBytes_; }
     std::uint32_t capacity() const { return cap_; }
+    // 调试/验收: 已占用槽数 / 空闲槽数(位图快照)。用于"并发压测后是否漏槽"的断言。
+    std::uint32_t inUse() const {
+        return static_cast<std::uint32_t>(popcount64(used_.load(std::memory_order_relaxed)));
+    }
+    std::uint32_t freeCount() const { return cap_ - inUse(); }
     // 调试: 某槽当前引用数(epoch 不符视为 0)
     std::uint32_t refsOf(const FrameHandle& h) const {
         if (h.index >= cap_) return 0u;
@@ -165,14 +193,6 @@ public:
     }
 
 private:
-    // 空闲链 tagged 指针打包: 高 32 位=全局 tag(每次 push/pop 单调 +1, 提供 ABA 保护), 低 32 位=槽下标
-    static constexpr std::uint32_t EMPTY = 0xFFFFFFFFu;
-    static std::uint64_t pack(std::uint32_t idx, std::uint32_t tag) {
-        return (static_cast<std::uint64_t>(tag) << 32) | idx;
-    }
-    static std::uint32_t IDX(std::uint64_t v) { return static_cast<std::uint32_t>(v & 0xFFFFFFFFull); }
-    static std::uint32_t TAG(std::uint64_t v) { return static_cast<std::uint32_t>(v >> 32); }
-
     // 控制字打包: 高 32 位 = epoch(代数), 低 32 位 = refs(拥有者数)。二者一个原子字 => 校验+改计数线性化。
     static std::uint64_t makeCtl(std::uint32_t epoch, std::uint32_t refs) {
         return (static_cast<std::uint64_t>(epoch) << 32) | refs;
@@ -180,46 +200,40 @@ private:
     static std::uint32_t EPOCH(std::uint64_t v) { return static_cast<std::uint32_t>(v >> 32); }
     static std::uint32_t REFS (std::uint64_t v) { return static_cast<std::uint32_t>(v & 0xFFFFFFFFull); }
 
-    // 无锁压入空闲槽: 把 head 旧值写进该槽的 next, 再 CAS 头; 失败则用刷新后的 head 重试。
-    void pushFree(std::uint32_t idx) {
-        std::uint64_t old = head_.load(std::memory_order_relaxed);
-        for (;;) {
-            ctl_[idx].next.store(old, std::memory_order_relaxed);      // 新节点指向当前链头
-            if (head_.compare_exchange_weak(old, pack(idx, TAG(old) + 1),
-                                            std::memory_order_release,
-                                            std::memory_order_relaxed)) // tag 递增 => 防 ABA
-                return;
-            // CAS 失败时 old 被自动刷新, 需重写 next 再试
-        }
+    // 最低置位的下标(调用方保证 v != 0)
+    static std::uint32_t ctz64(std::uint64_t v) {
+#if defined(_MSC_VER)
+        unsigned long i = 0;
+        _BitScanForward64(&i, v);
+        return static_cast<std::uint32_t>(i);
+#elif defined(__GNUC__) || defined(__clang__)
+        return static_cast<std::uint32_t>(__builtin_ctzll(v));
+#else
+        std::uint32_t i = 0;
+        while (((v >> i) & 1ull) == 0) ++i;
+        return i;
+#endif
     }
-    // 无锁弹出一个空闲槽: 读链头 idx 与其 next, CAS 把头移到 next; tag 递增防 ABA。
-    bool popFree(std::uint32_t& outIdx) {
-        std::uint64_t old = head_.load(std::memory_order_acquire);
-        for (;;) {
-            const std::uint32_t idx = IDX(old);
-            if (idx == EMPTY) return false;                            // 空池
-            const std::uint64_t nxt = ctl_[idx].next.load(std::memory_order_relaxed); // 弹出时该 idx 独占, 读安全
-            if (head_.compare_exchange_weak(old, pack(IDX(nxt), TAG(old) + 1),
-                                            std::memory_order_acq_rel,
-                                            std::memory_order_acquire)) {
-                outIdx = idx;                                          // tag 变化使并发 pop 失败并重启, 消除 ABA
-                return true;
-            }
-        }
+    // 可移植 popcount(不依赖 -mpopcnt): 仅调试断言用, 不在热路径
+    static std::uint32_t popcount64(std::uint64_t v) {
+        v = v - ((v >> 1) & 0x5555555555555555ull);
+        v = (v & 0x3333333333333333ull) + ((v >> 2) & 0x3333333333333333ull);
+        v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Full;
+        return static_cast<std::uint32_t>((v * 0x0101010101010101ull) >> 56);
     }
 
-    // 每槽控制块: 一个打包原子 ctl([epoch|refs]) + 一个 Treiber 后继。atomic 不可拷贝, 用 unique_ptr<Ctl[]>。
+    // 每槽控制块: 只有打包原子 ctl([epoch|refs])。atomic 不可拷贝, 用 unique_ptr<Ctl[]>。
     // Ctl 按缓存线对齐(RK3588 Cortex-A76/A55 L1 line=64B), 减少不同槽 CAS 之间的伪共享。
     struct alignas(64) Ctl {
         std::atomic<std::uint64_t> ctl{0};   // [epoch:高32 | refs:低32]; 初值 0 => epoch=0 视为"空/无效句柄"
-        std::atomic<std::uint64_t> next{0};  // tagged Treiber 空闲链后继(打包 next idx+全局tag)
     };
 
-    std::uint32_t          cap_;         // 槽位总数(池容量, 分档封顶)
+    std::uint32_t          cap_;         // 槽位总数(池容量, 分档封顶, <=64)
+    std::uint64_t          mask_ = 0;    // 低 cap_ 位为 1 的掩码
     std::size_t            frameBytes_;  // 每槽字节数
     std::vector<std::vector<std::uint8_t>> buf_;   // 帧字节(DMA 槽的软件等价; 生产换 dmabuf fd)
-    std::unique_ptr<Ctl[]> ctl_;         // 每槽控制块数组(打包 ctl + next)
-    std::atomic<std::uint64_t> head_{ pack(EMPTY, 0) };  // 空闲链头(打包 idx+全局tag)
+    std::unique_ptr<Ctl[]> ctl_;         // 每槽控制块数组(打包 ctl)
+    std::atomic<std::uint64_t> used_{0}; // 空闲位图: bit=1 已占用; acquire 占位 / 末次 release 清位
 };
 
 // ————————————————————————————————————————————————

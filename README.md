@@ -25,7 +25,8 @@ include/iotbox/          —— 各层接口 + 内联实现（模板/无锁结�
                   RknnInferenceEngine / DetectUnit（唯一多线程单元，thread_local 引擎） / DeviceControlService
   driver.h        L3 设备驱动：IDevice / IFrameSource / FrameBlockPool（epoch 与 refs 打包进单个
                   64 位原子控制字 [epoch:高32|refs:低32]，retain/release 用单条 CAS 线性化"查+改"防 ABA
-                  + tagged Treiber 无锁空闲链；控制块 struct alignas(64) Ctl + unique_ptr<Ctl[]> 承载） /
+                  + 64 位空闲位图：acquire 单条 CAS 占位、末次 release 用 fetch_and 清位（位只能晚清）；
+                  控制块 struct alignas(64) Ctl + unique_ptr<Ctl[]> 承载，容量上限 64 槽） /
                   Ipc·Nvr·Ptz·Sensor·Actuator·MqttChannel 设备（并发字段原子化） / IPlatformHal·RockchipHal（仿真 + npuCoreCount） / DeviceManager（shared_mutex 读写锁）
   data.h          L3 数据存取：WriteTask + 四类存储接口（时序/媒体/配置/事件日志） + DataManager + StorageUnit（落盘线程）
   iotbox.h        伞形头（包含顺序即依赖方向） + 装配根 IotBox
@@ -146,6 +147,7 @@ IotBox::submitPresetAlign(task)
 | G-4 | `waitPop` 有界自旋后退避 `sleep`（防 `SCHED_FIFO` 饿死低功耗核/过热） |
 | R-1 | 删除 `Lane` / `DirectLink`+看门狗 / `makeLink` / `resizeThreads` / 监控线程：三者互锁且运行期零调用，线程数与队列改由装配期定死，过载只走 `DropPolicy`（`runtime.h` 412→164 行；线程数 13→15 = 去掉 1 条监控线程 + 3 条检测线程真正开始运行） |
 | R-2 | 修复 `DetectUnit` 线程从未真正启动：旧 `start()` 走 `resizeThreads` 而未置 `running_`，线程起来即退出，检测命中恒为 0（现为 7 帧中 2 帧命中） |
+| R-3 | 帧池分配器由 tagged Treiber 空闲链改为 64 位空闲位图 + 单字 CAS：去掉每槽 `next` 与 ABA tag，把正确性论证收敛为一条不变量「位只能晚清」；并发压测 160 万次 acquire/retain/release 后 `inUse==0` |
 
 > **仍须上板验证**：本机无 aarch64 编译器，上述修订经 Python 静态校验保证结构自洽，但弱序边角、真机 ThreadSanitizer 与老化只能交叉编译到 RK3588 后确认。另外 `FrameBlockPool` 的扁平 `vector` 槽是 dmabuf/DRM 缓冲的**软件等价物**——生产硬解是 **NV12 多平面 + stride 对齐的 dmabuf fd**，`map()`/`rga`/`mpp`/`npuRun` 需改为吃 fd/plane/stride（接口形状不变，只换驱动内部实现）。
 
