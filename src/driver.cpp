@@ -67,7 +67,7 @@ void IpcCameraDevice::heartbeat() {
     // 生产: 检查取流是否断流/长时间无帧 -> 若异常置 FAULT
     DeviceStatus s;
     s.state = online_.load(std::memory_order_relaxed) ? DeviceState::ONLINE : DeviceState::FAULT;
-    s.ts    = static_cast<std::int64_t>(seq_.load(std::memory_order_relaxed));   // 用帧号当"存活计数器"
+    s.ts    = static_cast<std::int64_t>(seq_.   load(std::memory_order_relaxed));   // 用帧号当"存活计数器"
     cache_.publish(s);                            // 单写者发布无锁快照
 }
 bool IpcCameraDevice::grab(FrameHandle& out, int) {
